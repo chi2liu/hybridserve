@@ -1482,6 +1482,7 @@ def _ddp_train_worker(
         }
         out_cfg = dict(base_cfg)
         out_cfg["architectures"] = ["DFlash2DSparkDraftModel"]
+        out_cfg.setdefault("aux_hidden_state", "hc_mix")
         out_cfg["dspark_config"] = dspark_cfg
         out_cfg["dflash_config"] = dict(base_cfg["dflash_config"])
         out_cfg["dflash_config"]["dspark_config"] = dspark_cfg

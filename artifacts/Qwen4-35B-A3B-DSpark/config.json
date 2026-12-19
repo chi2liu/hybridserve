@@ -52,6 +52,7 @@
   "has_embed_tokens": false,
   "dflash_config": {
     "block_size": 8,
+    "aux_hidden_state": "hc_mix",
     "target_layer_ids": [
       19,
       23,

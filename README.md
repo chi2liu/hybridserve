@@ -24,11 +24,10 @@
 │       ├── studio_app.py       # FastAPI server & live OpenAI-compatible proxy routes
 │       ├── telemetry_data.py   # Calibrated Roofline surrogate & walkthrough presets
 │       └── static/index.html   # Interactive HybridServe Studio browser UI
-└── artifacts/                  # vLLM engine patches, distillation & H100 harnesses
+└── artifacts/                  # vLLM engine patch, distillation & H100 harnesses
     ├── README.md               # SM90 H100 build, distillation & serving instructions
     ├── patches/
-    │   ├── phase1_vllm_qwen4_dflash2_adaptive.patch
-    │   └── phase2_deepinfer_vllm_qwen4_dspark.patch
+    │   └── hybridserve_vllm_latest.patch
     ├── scripts/
     │   └── distill_qwen4_dspark.py
     ├── Qwen4-35B-A3B-DSpark/
