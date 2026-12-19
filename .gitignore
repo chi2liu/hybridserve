@@ -1,0 +1,19 @@
+# Byte-compiled / packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# OS / Editor metadata
+.DS_Store
+.idea/
+.vscode/
+*.swp

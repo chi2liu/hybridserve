@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybridserve"
+version = "0.2.0"
+description = "HybridServe CLI and Interactive Studio for Speculative Hybrid-MoE Serving and Batch-Invariant RLVR Rollouts"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.26.0",
+]
+
+[project.scripts]
+hybridserve = "hybridserve.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["hybridserve*"]
+
+[tool.setuptools.package-data]
+hybridserve = ["static/*.html"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

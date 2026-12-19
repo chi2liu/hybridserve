@@ -1,0 +1,1865 @@
+diff --git a/tests/models/qwen4_exp/test_qwen4_deepinfer_adaptive.py b/tests/models/qwen4_exp/test_qwen4_deepinfer_adaptive.py
+new file mode 100644
+index 0000000..ca4f4a1
+--- /dev/null
++++ b/tests/models/qwen4_exp/test_qwen4_deepinfer_adaptive.py
+@@ -0,0 +1,338 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Tests for DeepInfer x Qwen4Exp DFlash2 + AdaptiveVerification integration."""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from vllm.model_executor.models.config import (
++    Qwen4ExpForConditionalGenerationConfig,
++)
++from vllm.models.qwen4_exp.common.qsa_indexer import (
++    QSAIndexerBackend,
++    QSAIndexerMetadataBuilder,
++)
++from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForCausalLM
++from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
++    qsa_select_paged_decode,
++    qsa_select_paged_varlen_decode,
++)
++from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSANvidiaMetadataBuilder
++from vllm.model_executor.models.interfaces import SupportsEagle3, supports_eagle3
++from vllm.v1.attention.backends.short_conv_attn import (
++    PleShortConvAttentionBackend,
++    PleShortConvAttentionMetadataBuilder,
++)
++from vllm.v1.worker.gpu.async_utils import StepTimingCollector, StepTimingSample
++from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
++    DecodePerfCache,
++    OnlineRuntimeEstimator,
++    TwoLevelMedianFilter,
++)
++from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
++
++
++def test_pillar1_qwen4_eagle3_and_spec_methods() -> None:
++    assert supports_eagle3(Qwen4ExpForCausalLM)
++    assert SupportsEagle3 in Qwen4ExpForCausalLM.__mro__
++    for method in ("mtp", "dflash", "dspark", "eagle", "eagle3"):
++        vllm_cfg = SimpleNamespace(
++            speculative_config=SimpleNamespace(method=method),
++            parallel_config=SimpleNamespace(
++                pipeline_parallel_size=1,
++                use_sequence_parallel_moe=False,
++                enable_dbo=False,
++                ubatch_size=1,
++            ),
++            cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
++            model_config=SimpleNamespace(
++                hf_text_config=SimpleNamespace(
++                    mamba_ssm_dtype="float32",
++                    hc_count=4,
++                    ple_layer_ids=[0],
++                )
++            ),
++        )
++        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_cfg)
++
++
++def test_pillar2_qwen4_varlen_backend_contracts() -> None:
++    assert PleShortConvAttentionBackend.supports_device_cpu_query_lens_mismatch()
++    assert QSAIndexerBackend.supports_device_cpu_query_lens_mismatch()
++
++    vllm_cfg = SimpleNamespace(
++        num_speculative_tokens=15,
++        speculative_config=SimpleNamespace(
++            num_speculative_tokens=15,
++            max_num_new_slots_for_drafting=0,
++            enable_adaptive_verification=True,
++        ),
++        model_config=SimpleNamespace(is_Resize=False),
++    )
++    dummy_mamba_spec = SimpleNamespace()
++    dummy_attn_spec = SimpleNamespace(
++        kv_quant_mode=SimpleNamespace(is_nvfp4=False)
++    )
++    assert (
++        PleShortConvAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(
++            vllm_cfg, dummy_mamba_spec
++        )
++        == 16
++    )
++    assert (
++        QSAIndexerMetadataBuilder.get_varlen_cudagraph_max_query_len(
++            vllm_cfg, dummy_attn_spec
++        )
++        == 16
++    )
++    assert (
++        Qwen4ExpQSANvidiaMetadataBuilder.get_varlen_cudagraph_max_query_len(
++            vllm_cfg, dummy_attn_spec
++        )
++        == 16
++    )
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
++def test_pillar2_qsa_varlen_decode_kernel_parity(dtype: torch.dtype) -> None:
++    torch.manual_seed(42)
++    device = torch.device("cuda")
++    num_heads = 16
++    head_dim = 128
++    page_size = 16
++    num_pages_per_req = 128
++    total_blocks = 1024
++    compress_ratio = 4
++    token_topk = 2048
++    block_topk = token_topk // compress_ratio
++    max_decode_query_len = 16
++
++    # Ragged active requests [1, 7, 4, 15] + 2 zero-length graph-padded requests
++    # + 5 trailing unmapped padded token rows at the end of the graph buffer!
++    req_qlens = [1, 7, 4, 15, 0, 0]
++    active_tokens = sum(req_qlens)
++    padded_tokens = 32
++    num_reqs = len(req_qlens)
++
++    q_fp32 = torch.randn(padded_tokens, num_heads, head_dim, device=device)
++    k_fp32 = torch.randn(total_blocks, page_size, 1, head_dim, device=device)
++    if dtype == torch.float8_e4m3fn:
++        q = q_fp32.clamp(-2.0, 2.0).to(torch.float8_e4m3fn)
++        k_cache = k_fp32.clamp(-2.0, 2.0).to(torch.float8_e4m3fn)
++    else:
++        q = q_fp32.to(dtype)
++        k_cache = k_fp32.to(dtype)
++
++    page_table = torch.randint(
++        0, total_blocks, (num_reqs, num_pages_per_req), dtype=torch.int32, device=device
++    )
++    qsl_list = [0]
++    for ql in req_qlens:
++        qsl_list.append(qsl_list[-1] + ql)
++    query_start_loc = torch.tensor(qsl_list, dtype=torch.int32, device=device)
++
++    visible_blocks = torch.zeros(padded_tokens, dtype=torch.int32, device=device)
++    req_base_vis = [900, 1400, 320, 1800, 0, 0]
++    cursor = 0
++    for r, ql in enumerate(req_qlens):
++        for j in range(ql):
++            visible_blocks[cursor + j] = req_base_vis[r] + j
++        cursor += ql
++    # Trailing padded rows [active_tokens:padded_tokens] keep visible_blocks == 0.
++
++    out_varlen = torch.full(
++        (padded_tokens, block_topk), -99, dtype=torch.int32, device=device
++    )
++    qsa_select_paged_varlen_decode(
++        q=q,
++        k_cache=k_cache,
++        page_table=page_table,
++        query_start_loc=query_start_loc,
++        visible_blocks=visible_blocks,
++        token_topk=token_topk,
++        compress_ratio=compress_ratio,
++        max_decode_query_len=max_decode_query_len,
++        block_indices=out_varlen,
++        topk_backend="auto",
++    )
++
++    # Compare each active request against single-request uniform decode kernel.
++    cursor = 0
++    for r, ql in enumerate(req_qlens):
++        if ql == 0:
++            continue
++        out_ref = torch.full(
++            (ql, block_topk), -99, dtype=torch.int32, device=device
++        )
++        qsa_select_paged_decode(
++            q=q[cursor : cursor + ql],
++            k_cache=k_cache,
++            page_table=page_table[r : r + 1],
++            visible_blocks=visible_blocks[cursor : cursor + ql],
++            token_topk=token_topk,
++            compress_ratio=compress_ratio,
++            decode_query_len=ql,
++            block_indices=out_ref,
++            topk_backend="auto",
++        )
++        for j in range(ql):
++            got_row = torch.sort(out_varlen[cursor + j]).values
++            ref_row = torch.sort(out_ref[j]).values
++            torch.testing.assert_close(got_row, ref_row)
++        cursor += ql
++
++    # Trailing padded rows must be filled with -1.
++    assert torch.all(out_varlen[active_tokens:] == -1)
++
++
++def test_pillar3_decode_perf_cache_and_online_estimator(tmp_path) -> None:
++    cache = DecodePerfCache(cache_dir=tmp_path)
++
++    def make_cfg(quant: str | None) -> SimpleNamespace:
++        return SimpleNamespace(
++            model_config=SimpleNamespace(
++                model="Qwen4-35B-A3B-FP8", dtype="torch.bfloat16", quantization="fp8"
++            ),
++            cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),
++            parallel_config=SimpleNamespace(
++                tensor_parallel_size=1,
++                pipeline_parallel_size=1,
++                data_parallel_size=1,
++                enable_expert_parallel=False,
++            ),
++            speculative_config=SimpleNamespace(
++                method="dflash",
++                model="Qwen4-35B-A3B-Dflash2",
++                num_speculative_tokens=15,
++                draft_lm_head_quantization=quant,
++            ),
++            scheduler_config=SimpleNamespace(
++                max_num_seqs=64, max_num_batched_tokens=2048
++            ),
++        )
++
++    k_none, meta_none = cache.build_key(
++        make_cfg(None), torch.device("cpu"), [8, 16, 32]
++    )
++    k_fp8, _ = cache.build_key(make_cfg("fp8"), torch.device("cpu"), [8, 16, 32])
++    assert k_none != k_fp8
++    assert cache.load(k_none) is None
++
++    draft_curve = [(1, 0.85), (2, 0.92), (4, 1.05)]
++    verify_curve = [(8, 2.40), (16, 2.65), (32, 3.10)]
++    saved = cache.save(k_none, meta_none, draft_curve, verify_curve)
++    assert saved is not None and saved.is_file()
++    loaded = cache.load(k_none)
++    assert loaded == (draft_curve, verify_curve)
++
++    # TwoLevelMedianFilter suppresses single-step spikes.
++    flt = TwoLevelMedianFilter(short_window=5, long_window=7, min_samples=3)
++    for v in [2.5, 2.6, 50.0, 2.4, 2.5]:
++        flt.update(v)
++    assert flt.ready
++    assert 2.35 <= flt.estimate <= 2.65
++
++    # OnlineRuntimeEstimator scales unobserved knots smoothly on KV context shift.
++    est = OnlineRuntimeEstimator(min_samples=3, rebuild_interval=4, blend_alpha=0.8)
++    est.reset_baseline(draft_curve, verify_curve)
++    for _ in range(4):
++        est.record_samples(
++            [
++                StepTimingSample(
++                    forward_ms=5.30,  # 2.0x of baseline verify_curve[16]=2.65
++                    drafter_ms=0.85,
++                    num_target_tokens=16,
++                    num_reqs=1,
++                    full_cudagraph=True,
++                )
++            ]
++        )
++    updated = est.maybe_build_updated_curves(force=True)
++    assert updated is not None
++    _, new_verify = dict(updated[0]), dict(updated[1])
++    assert np.isclose(new_verify[8], 2.40 * 2.0, rtol=1e-2)
++    assert np.isclose(new_verify[16], 5.30, rtol=1e-2)
++    assert np.isclose(new_verify[32], 3.10 * 2.0, rtol=1e-2)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
++def test_pillar3_step_timing_online_ring_buffer() -> None:
++    collector = StepTimingCollector(online_ring_capacity=8)
++    collector.enable_online(True)
++    x = torch.randn(256, 256, device="cuda")
++
++    # Prefill step must be ignored in online mode.
++    prefill_batch = SimpleNamespace(
++        num_tokens=128, num_tokens_after_padding=128, num_reqs=1, has_prefill=True
++    )
++    collector.record_batch(prefill_batch, full_cudagraph=False)
++    collector.forward_start()
++    _ = x @ x
++    collector.forward_end()
++    collector.drafter_start()
++    _ = x + x
++    collector.drafter_end()
++
++    # Decode step with FULL cudagraph records padded token bucket (16 instead of 13).
++    decode_batch = SimpleNamespace(
++        num_tokens=13, num_tokens_after_padding=16, num_reqs=2, has_prefill=False
++    )
++    collector.record_batch(decode_batch, full_cudagraph=True)
++    collector.forward_start()
++    _ = x @ x
++    collector.forward_end()
++    collector.drafter_start()
++    _ = x @ x
++    collector.drafter_end()
++
++    torch.cuda.synchronize()
++    samples = collector.poll_completed_samples()
++    assert len(samples) == 1
++    assert samples[0].num_target_tokens == 16
++    assert samples[0].num_reqs == 2
++    assert samples[0].full_cudagraph is True
++    assert samples[0].forward_ms > 0.0
++    assert samples[0].drafter_ms > 0.0
++
++
++def test_pillar4_dflash_draft_lm_head_quantization_option() -> None:
++    assert "draft_lm_head_quantization" in DFlashSpeculatorConfig.supported_options
++    assert "draft_lm_head_quantization" in DFlash2SpeculatorConfig.supported_options
++
++    spec_ok = SimpleNamespace(
++        draft_lm_head_quantization="fp8",
++        draft_model_config=SimpleNamespace(
++            dtype=torch.bfloat16, head_dtype=torch.bfloat16
++        ),
++    )
++    DFlash2SpeculatorConfig.apply_options(spec_ok)
++
++    spec_bad = SimpleNamespace(
++        draft_lm_head_quantization="fp8",
++        draft_model_config=SimpleNamespace(
++            dtype=torch.bfloat16, head_dtype=torch.float32
++        ),
++    )
++    with pytest.raises(ValueError, match="draft_lm_head_quantization"):
++        DFlash2SpeculatorConfig.apply_options(spec_bad)
++
++
++def test_pillar3_decode_perf_cache_non_json_metadata(tmp_path) -> None:
++    class _DummyQuantSpec:
++        def __repr__(self) -> str:
++            return "QuantSpec(fp8_e4m3)"
++
++    cache = DecodePerfCache(cache_dir=tmp_path)
++    key = "test_quant_spec_key"
++    meta = {"quant_spec": _DummyQuantSpec(), "nested": {"obj": _DummyQuantSpec()}}
++    draft_curve = [(1, 0.25), (4, 0.31)]
++    verify_curve = [(1, 1.10), (8, 1.45)]
++    saved = cache.save(key, meta, draft_curve, verify_curve)
++    assert saved is not None and saved.is_file()
++    loaded = cache.load(key)
++    assert loaded == (draft_curve, verify_curve)
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 22e2a50..52a92c5 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -67,6 +67,8 @@ if TYPE_CHECKING:
+     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
+     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
++    VLLM_ADAPTIVE_VERIFICATION_USE_CACHE: bool = True
++    VLLM_ADAPTIVE_VERIFICATION_ONLINE_ESTIMATOR: bool = True
+     VLLM_XPU_PP_MICROBATCH: bool = True
+     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
+     VLLM_XLA_USE_SPMD: bool = False
+@@ -1174,6 +1176,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
+         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
+     ),
++    "VLLM_ADAPTIVE_VERIFICATION_USE_CACHE": lambda: bool(
++        int(os.getenv("VLLM_ADAPTIVE_VERIFICATION_USE_CACHE", "1"))
++    ),
++    "VLLM_ADAPTIVE_VERIFICATION_ONLINE_ESTIMATOR": lambda: bool(
++        int(os.getenv("VLLM_ADAPTIVE_VERIFICATION_ONLINE_ESTIMATOR", "1"))
++    ),
+     # If set, the OpenAI API server will stay alive even after the underlying
+     # AsyncLLMEngine errors and stops serving requests
+     "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": lambda: bool(
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index 5979ae2..d90ba0f 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1766,10 +1766,14 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+             "mtp",
+             "ngram",
+             "ngram_gpu",
++            "dflash",
++            "dspark",
++            "eagle",
++            "eagle3",
+         }:
+             raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
++                "Qwen4Exp speculative decoding supports only MTP, DFlash/DFlash2, "
++                "DSpark, EAGLE/EAGLE3, and linear n-gram proposers"
+             )
+ 
+ 
+diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
+index 4154cd2..2ef872c 100644
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -37,6 +37,7 @@ from vllm.v1.attention.backend import (
+     AttentionMetadataBuilder,
+     CommonAttentionMetadata,
+     MultipleOf,
++    max_decode_query_len,
+ )
+ from vllm.v1.attention.backends.utils import (
+     PAD_SLOT_ID,
+@@ -644,6 +645,7 @@ class QSAIndexerMetadata(AttentionMetadata):
+     # Key rows per physical cache block.
+     storage_block_size: int
+     compress_ratio: int
++    is_uniform_decode: bool = True
+ 
+ 
+ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+@@ -652,6 +654,15 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+     supports_draft_decode_metadata_update = HAS_TRITON
+ 
++    @classmethod
++    def get_varlen_cudagraph_max_query_len(
++        cls,
++        vllm_config: VllmConfig,
++        kv_cache_spec: AttentionSpec,
++    ) -> int | None:
++        del kv_cache_spec
++        return max_decode_query_len(vllm_config)
++
+     def __init__(
+         self,
+         kv_cache_spec: AttentionSpec,
+@@ -660,6 +671,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+         device: torch.device,
+     ) -> None:
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
++        self.enable_adaptive_verification = bool(
++            vllm_config.speculative_config is not None
++            and vllm_config.speculative_config.enable_adaptive_verification
++        )
++        self.max_decode_query_len = max_decode_query_len(vllm_config)
+         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+         assert self.reorder_batch_threshold is not None
+         # The raw-key ring is the only QSA cache with an uncompressed spec.
+@@ -714,20 +730,38 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+             split_decodes_and_prefills(
+                 common_attn_metadata,
+                 decode_threshold=decode_threshold,
+-                require_uniform=True,
++                require_uniform=False,
+             )
+         )
+         assert num_decodes + num_prefills == common_attn_metadata.num_reqs
+         assert num_decode_tokens + num_prefill_tokens == num_tokens
+         decode_query_len = 0
++        is_uniform_decode = True
+         if num_decodes > 0:
+             query_lens_cpu = torch.diff(
+                 common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
+             )
+             nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
+             if nonzero_query_lens.numel() > 0:
+-                decode_query_len = int(nonzero_query_lens[0].item())
+-                assert torch.all(nonzero_query_lens == decode_query_len)
++                first_qlen = int(nonzero_query_lens[0].item())
++                max_qlen = int(nonzero_query_lens.max().item())
++                if (
++                    not self.enable_adaptive_verification
++                    and nonzero_query_lens.numel() == num_decodes
++                    and bool(torch.all(nonzero_query_lens == first_qlen).item())
++                ):
++                    decode_query_len = first_qlen
++                    is_uniform_decode = True
++                else:
++                    decode_query_len = (
++                        max(max_qlen, self.max_decode_query_len)
++                        if self.enable_adaptive_verification
++                        else max_qlen
++                    )
++                    is_uniform_decode = False
++            elif self.enable_adaptive_verification:
++                decode_query_len = self.max_decode_query_len
++                is_uniform_decode = False
+         build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+         k_work_metadata = self.k_work_metadata_buffer
+         request_capacity = None
+@@ -774,6 +808,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+             max_seq_len=common_attn_metadata.max_seq_len,
+             storage_block_size=self.storage_block_size,
+             compress_ratio=self.compress_ratio,
++            is_uniform_decode=is_uniform_decode,
+         )
+ 
+     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
+@@ -848,6 +883,10 @@ class QSAIndexerBackend(AttentionBackend):
+         # QSA pages are packed beside the main KV pages within each block.
+         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
+ 
++    @classmethod
++    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
++        return True
++
+ 
+ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
+     supports_dcp = False
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 73a75f0..8234982 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inference-only Qwen4Exp model."""
+ 
++import os
+ from collections.abc import Iterable
+ from itertools import islice
+ 
+@@ -33,11 +34,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
+     MambaStateShapes,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -371,7 +374,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
+-    ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
++        return_aux_hidden_state: bool = False,
++        aux_capture_mode: str = "hc_mix",
++    ) -> (
++        tuple[torch.Tensor, BlockOutput, torch.Tensor]
++        | tuple[torch.Tensor, BlockOutput, torch.Tensor, torch.Tensor]
++    ):
+         if prev_block_output is None:
+             assert prev_injection is None
+         attn_hc = self.attn_hyper_connection
+@@ -404,6 +412,20 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        aux_hidden_state: torch.Tensor | None = None
++        if return_aux_hidden_state:
++            if aux_capture_mode == "hc_mean":
++                aux_hidden_state = hidden_states.unflatten(
++                    -1, (attn_hc.hc_count, attn_hc.hidden_size)
++                ).mean(dim=-2)
++                if self.use_hc_sequence_parallel:
++                    aux_hidden_state = sp_all_gather(aux_hidden_state)[
++                        : positions.shape[-1]
++                    ]
++            else:
++                # Zero-overhead capture: block_input is already the mixed single-stream
++                # state (matching SGLang/SpecForge DFlash2 training) and already SP-gathered.
++                aux_hidden_state = block_input
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type == "indexed_attention":
+@@ -434,6 +456,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                 mlp_out = (
+                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                 )
++        if return_aux_hidden_state:
++            assert aux_hidden_state is not None
++            return hidden_states, mlp_out, injection, aux_hidden_state
+         return hidden_states, mlp_out, injection
+ 
+ 
+@@ -487,7 +512,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(EagleModelMixin, nn.Module):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -587,6 +612,15 @@ class Qwen4ExpModel(nn.Module):
+             )
+         else:
+             self._mtp_hidden_buffer = None
++        self.aux_hidden_state_layers: tuple[int, ...] = ()
++        self.aux_hidden_state_mode = os.environ.get(
++            "VLLM_QWEN4_AUX_HIDDEN_MODE", "hc_mix"
++        )
++        if self.aux_hidden_state_mode not in ("hc_mix", "hc_mean"):
++            raise ValueError(
++                "Unsupported VLLM_QWEN4_AUX_HIDDEN_MODE="
++                f"{self.aux_hidden_state_mode!r}; expected 'hc_mix' or 'hc_mean'."
++            )
+ 
+     def process_weights_after_loading(self) -> None:
+         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
+@@ -660,6 +694,8 @@ class Qwen4ExpModel(nn.Module):
+         block_output = None
+         injection = None
+         last_layer = None
++        aux_hidden_states: list[torch.Tensor] = []
++        capture_layers = self.aux_hidden_state_layers
+         if self.start_layer < self.end_layer:
+             self._start_layer_ple_prefetch(
+                 self.layers[self.start_layer],
+@@ -678,15 +714,29 @@ class Qwen4ExpModel(nn.Module):
+                     query_start_loc,
+                     ngram_context,
+                 )
+-            hidden_states, block_output, injection = layer(
+-                hidden_states=hidden_states,
+-                prev_block_output=block_output,
+-                prev_injection=injection,
+-                positions=positions,
+-                input_ids=input_ids,
+-                query_start_loc=query_start_loc,
+-                ngram_context=ngram_context,
+-            )
++            if capture_layers and layer_idx in capture_layers:
++                hidden_states, block_output, injection, aux_hidden = layer(
++                    hidden_states=hidden_states,
++                    prev_block_output=block_output,
++                    prev_injection=injection,
++                    positions=positions,
++                    input_ids=input_ids,
++                    query_start_loc=query_start_loc,
++                    ngram_context=ngram_context,
++                    return_aux_hidden_state=True,
++                    aux_capture_mode=self.aux_hidden_state_mode,
++                )
++                aux_hidden_states.append(aux_hidden)
++            else:
++                hidden_states, block_output, injection = layer(
++                    hidden_states=hidden_states,
++                    prev_block_output=block_output,
++                    prev_injection=injection,
++                    positions=positions,
++                    input_ids=input_ids,
++                    query_start_loc=query_start_loc,
++                    ngram_context=ngram_context,
++                )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+             ):
+@@ -753,6 +803,21 @@ class Qwen4ExpModel(nn.Module):
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if capture_layers and self.config.num_hidden_layers in capture_layers:
++            if self.aux_hidden_state_mode == "hc_mean":
++                mean_hidden = multi_hidden.unflatten(
++                    -1, (self.config.hc_count, self.config.hidden_size)
++                ).mean(dim=-2)
++                if (
++                    self.use_hc_sequence_parallel
++                    and self._mtp_hidden_buffer is None
++                ):
++                    mean_hidden = sp_all_gather(mean_hidden)[:full_num_tokens]
++                aux_hidden_states.append(mean_hidden)
++            else:
++                aux_hidden_states.append(sample_hidden_states)
++        if capture_layers:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -802,6 +867,7 @@ class Qwen4ExpModel(nn.Module):
+ class Qwen4ExpForCausalLM(
+     nn.Module,
+     HasInnerState,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -897,6 +963,9 @@ class Qwen4ExpForCausalLM(
+             **kwargs,
+         )
+ 
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        self.model._set_aux_hidden_state_layers(layers)
++
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.model.embed_input_ids(input_ids)
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+index 0b98b22..6fd126a 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -114,6 +114,118 @@ def _qsa_mqa_paged_uniform_kernel(
+         )
+ 
+ 
++@triton.jit(
++    do_not_specialize_on_alignment=[
++        "page_table_ptr",
++        "query_start_loc_ptr",
++        "visible_blocks_ptr",
++    ],
++)
++def _qsa_mqa_paged_varlen_decode_kernel(
++    q_ptr,
++    k_cache_ptr,
++    page_table_ptr,
++    query_start_loc_ptr,
++    visible_blocks_ptr,
++    logits_ptr,
++    stride_q_row,
++    stride_q_head,
++    stride_cache_block,
++    stride_cache_token,
++    stride_table_req,
++    stride_logits_row,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    NUM_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    MAX_DECODE_QUERY_LEN: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    TILES_PER_PROG: tl.constexpr,
++    STAGES: tl.constexpr,
++) -> None:
++    NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
++    MAX_DECODE_QUERY_LEN_PADDED: tl.constexpr = max(
++        1, triton.next_power_of_2(MAX_DECODE_QUERY_LEN)
++    )
++    NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
++    BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
++    request = tl.program_id(0)
++    q_start = tl.load(query_start_loc_ptr + request)
++    q_end = tl.load(query_start_loc_ptr + request + 1)
++    req_qlen = q_end - q_start
++    if req_qlen <= 0:
++        return
++
++    tile_start = tl.program_id(1) * TILES_PER_PROG
++    query_offsets = tl.arange(0, MAX_DECODE_QUERY_LEN_PADDED)
++    valid_query_offsets = (query_offsets < req_qlen) & (
++        query_offsets < MAX_DECODE_QUERY_LEN
++    )
++    rows = q_start + query_offsets
++    visible = tl.load(
++        visible_blocks_ptr + rows,
++        mask=valid_query_offsets,
++        other=0,
++    )
++    max_visible = tl.max(visible, axis=0)
++    if tile_start * BLOCK_N >= max_visible:
++        return
++    tile_end = tl.minimum(tile_start + TILES_PER_PROG, tl.cdiv(max_visible, BLOCK_N))
++    tile_end = tl.minimum(tile_end, tl.cdiv(NUM_COLUMNS, BLOCK_N))
++
++    dims = tl.arange(0, BLOCK_D)
++    n = tl.arange(0, MAX_DECODE_QUERY_LEN_PADDED * NUM_HEADS_PADDED)
++    query_offset = n // NUM_HEADS_PADDED
++    head = n % NUM_HEADS_PADDED
++    valid_query = (
++        (query_offset < req_qlen)
++        & (query_offset < MAX_DECODE_QUERY_LEN)
++        & (head < NUM_HEADS)
++    )
++    query = tl.load(
++        q_ptr
++        + (q_start + query_offset)[None, :] * stride_q_row
++        + head[None, :] * stride_q_head
++        + dims[:, None],
++        mask=valid_query[None, :] & (dims[:, None] < HEAD_DIM),
++        other=0.0,
++    )
++    column_offsets = tl.arange(0, BLOCK_N)
++    for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
++        columns = tile * BLOCK_N + column_offsets
++        live = columns < max_visible
++        logical_page = tl.minimum(columns // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
++        page_offset = columns % PAGE_SIZE
++        physical_page = tl.load(
++            page_table_ptr + request * stride_table_req + logical_page,
++            mask=live,
++            other=0,
++        )
++        keys = tl.load(
++            k_cache_ptr
++            + physical_page[:, None].to(tl.int64) * stride_cache_block
++            + page_offset[:, None] * stride_cache_token
++            + dims[None, :],
++            mask=live[:, None] & (dims[None, :] < HEAD_DIM),
++            other=0.0,
++            eviction_policy="evict_first",
++        )
++        scores = tl.dot(keys, query, out_dtype=tl.float32)
++        scores = tl.where(valid_query[None, :], tl.maximum(scores, 0.0), 0.0)
++        scores = tl.reshape(
++            scores,
++            (BLOCK_N, MAX_DECODE_QUERY_LEN_PADDED, NUM_HEADS_PADDED),
++        )
++        score = tl.sum(scores, axis=2)
++        tl.store(
++            logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
++            score,
++            mask=valid_query_offsets[None, :]
++            & (columns[:, None] < NUM_COLUMNS)
++            & (columns[:, None] < visible[None, :]),
++        )
++
++
+ @triton.jit(
+     do_not_specialize=["num_rows", "query_offset"],
+     do_not_specialize_on_alignment=[
+@@ -394,6 +506,35 @@ def warmup_qsa_mqa_paged_decode(
+                 triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+             ),
+         )
++        if decode_query_len == max_decode_query_len:
++            query_start_loc_ptr = TritonWarmupTensor(torch.int32)
++            _qsa_mqa_paged_varlen_decode_kernel.warmup(
++                q_ptr,
++                k_cache_ptr,
++                page_table_ptr,
++                query_start_loc_ptr,
++                visible_blocks_ptr,
++                logits_ptr,
++                num_heads * head_dim,
++                head_dim,
++                k_cache.stride(0),
++                k_cache.stride(1),
++                page_table.stride(0),
++                columns,
++                PAGE_SIZE=page_size,
++                PAGE_TABLE_WIDTH=page_table_width,
++                NUM_HEADS=num_heads,
++                HEAD_DIM=head_dim,
++                MAX_DECODE_QUERY_LEN=max_decode_query_len,
++                BLOCK_N=_DECODE_BLOCK_N,
++                TILES_PER_PROG=tiles_per_program,
++                STAGES=2,
++                num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++                grid=(
++                    num_requests,
++                    triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
++                ),
++            )
+     return profiles
+ 
+ 
+@@ -694,6 +835,69 @@ def qsa_select_paged_decode(
+     )
+ 
+ 
++def qsa_select_paged_varlen_decode(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    page_table: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    visible_blocks: torch.Tensor,
++    token_topk: int,
++    compress_ratio: int,
++    max_decode_query_len: int,
++    block_indices: torch.Tensor,
++    topk_backend: str = "auto",
++) -> None:
++    """Score and select compressed blocks for a ragged decode/verify batch."""
++    assert token_topk % compress_ratio == 0
++    assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
++    assert max_decode_query_len > 0
++    assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
++    num_requests = page_table.shape[0]
++    assert query_start_loc.shape == (num_requests + 1,)
++    assert visible_blocks.shape == (q.shape[0],)
++    if num_requests == 0 or q.shape[0] == 0:
++        return
++
++    columns = page_table.shape[1] * k_cache.shape[1]
++    logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
++    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
++    grid = (
++        num_requests,
++        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
++    )
++    _qsa_mqa_paged_varlen_decode_kernel[grid](
++        q,
++        k_cache,
++        page_table,
++        query_start_loc,
++        visible_blocks,
++        logits,
++        *q.stride()[:-1],
++        *k_cache.stride()[:2],
++        *page_table.stride()[:-1],
++        *logits.stride()[:-1],
++        PAGE_SIZE=k_cache.shape[1],
++        PAGE_TABLE_WIDTH=page_table.shape[1],
++        NUM_HEADS=q.shape[1],
++        HEAD_DIM=q.shape[2],
++        MAX_DECODE_QUERY_LEN=max_decode_query_len,
++        BLOCK_N=_DECODE_BLOCK_N,
++        TILES_PER_PROG=tiles_per_program,
++        STAGES=2,
++        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++    )
++    _topk(
++        logits,
++        visible_blocks,
++        token_topk,
++        compress_ratio,
++        block_indices,
++        torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
++        topk_backend,
++        prefill=False,
++    )
++
++
+ def qsa_select_paged_prefill(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index d4a17fd..c23476a 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -53,6 +53,7 @@ from vllm.v1.attention.backend import (
+     AttentionType,
+     CommonAttentionMetadata,
+     MultipleOf,
++    max_decode_query_len,
+ )
+ from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+@@ -196,6 +197,20 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
+     supports_update_block_table = True
+     supports_draft_decode_metadata_update = True
+ 
++    @classmethod
++    def get_varlen_cudagraph_max_query_len(
++        cls,
++        vllm_config: VllmConfig,
++        kv_cache_spec: AttentionSpec,
++    ) -> int | None:
++        if (
++            kv_cache_spec.kv_quant_mode.is_nvfp4
++            and current_platform.is_device_capability_family(100)
++        ):
++            # SM100 NVFP4 PrimTS builds plans from host query_start_loc_cpu.
++            return None
++        return max_decode_query_len(vllm_config)
++
+     def __init__(
+         self,
+         kv_cache_spec: AttentionSpec,
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+index be74795..cb6673f 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -122,7 +122,8 @@ class QSAIndexer(nn.Module):
+             QSA_TOPK_BACKENDS,
+             init_gvr2,
+             use_gvr2_topk,
+-        )
++            qsa_select_paged_varlen_decode,
++)
+ 
+         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+         if self.topk_backend not in QSA_TOPK_BACKENDS:
+@@ -270,6 +271,7 @@ class QSAIndexer(nn.Module):
+         from .ops.qsa_indexer import (
+             qsa_select_paged_decode,
+             qsa_select_paged_prefill,
++            qsa_select_paged_varlen_decode,
+         )
+ 
+         raw_metadata, compressed_metadata = metadata
+@@ -410,23 +412,39 @@ class QSAIndexer(nn.Module):
+         decode_query_len = compressed_metadata.decode_query_len
+         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
+         block_indices = out
+-        # Decode requests occupy the leading rows and share one query length.
++        # Decode requests occupy the leading rows; dispatch uniform vs varlen.
+         if num_decode_tokens:
+             num_decodes = compressed_metadata.num_decodes
+-            if num_decodes * decode_query_len != num_decode_tokens:
+-                raise ValueError("QSA decode rows must form a uniform request batch")
+             decode_slice = slice(0, num_decode_tokens)
+-            qsa_select_paged_decode(
+-                q[decode_slice],
+-                compressed_key_cache,
+-                compressed_metadata.block_table[:num_decodes],
+-                visible_blocks[decode_slice],
+-                self.token_topk,
+-                self.compress_ratio,
+-                decode_query_len,
+-                block_indices[decode_slice],
+-                self.topk_backend,
+-            )
++            if compressed_metadata.is_uniform_decode:
++                if num_decodes * decode_query_len != num_decode_tokens:
++                    raise ValueError(
++                        "QSA decode rows must form a uniform request batch"
++                    )
++                qsa_select_paged_decode(
++                    q[decode_slice],
++                    compressed_key_cache,
++                    compressed_metadata.block_table[:num_decodes],
++                    visible_blocks[decode_slice],
++                    self.token_topk,
++                    self.compress_ratio,
++                    decode_query_len,
++                    block_indices[decode_slice],
++                    self.topk_backend,
++                )
++            else:
++                qsa_select_paged_varlen_decode(
++                    q[decode_slice],
++                    compressed_key_cache,
++                    compressed_metadata.block_table[:num_decodes],
++                    compressed_metadata.query_start_loc[: num_decodes + 1],
++                    visible_blocks[decode_slice],
++                    self.token_topk,
++                    self.compress_ratio,
++                    max(decode_query_len, 1),
++                    block_indices[decode_slice],
++                    self.topk_backend,
++                )
+ 
+         # Prefill requests follow the leading decode rows in the reordered batch.
+         if num_decode_tokens < num_tokens:
+diff --git a/vllm/v1/attention/backends/short_conv_attn.py b/vllm/v1/attention/backends/short_conv_attn.py
+index 41bd7c3..e018140 100644
+--- a/vllm/v1/attention/backends/short_conv_attn.py
++++ b/vllm/v1/attention/backends/short_conv_attn.py
+@@ -15,6 +15,7 @@ from vllm.v1.attention.backend import (
+     AttentionBackend,
+     AttentionCGSupport,
+     CommonAttentionMetadata,
++    max_decode_query_len,
+ )
+ from vllm.v1.attention.backends.mamba_attn import (
+     BaseMambaAttentionMetadata,
+@@ -155,6 +156,10 @@ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
+         # The dilated PLE conv path has not been validated.
+         return False
+ 
++    @classmethod
++    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
++        return True
++
+ 
+ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
+     metadata_cls = PleShortConvAttentionMetadata
+@@ -165,6 +170,15 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
+     supports_update_block_table = False
+     needs_causal_conv1d_metadata = False
+ 
++    @classmethod
++    def get_varlen_cudagraph_max_query_len(
++        cls,
++        vllm_config: VllmConfig,
++        kv_cache_spec: MambaSpec,
++    ) -> int | None:
++        del kv_cache_spec
++        return max_decode_query_len(vllm_config)
++
+     def __init__(
+         self,
+         kv_cache_spec: MambaSpec,
+diff --git a/vllm/v1/worker/gpu/async_utils.py b/vllm/v1/worker/gpu/async_utils.py
+index ed4ea63..8db073b 100644
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -49,17 +49,40 @@ class StepTimingEvents:
+ 
+ 
+ class StepTimingCollector:
+-    """Times the steps run inside `collect`; record calls no-op outside it.
++    """Times steps inside `collect` (offline profiling) or asynchronously via
++    a non-blocking CUDA-event ring buffer when `enable_online(True)` is set.
+ 
+-    Every step gets its own events, so the steps queue back-to-back and the
+-    block resolves them all behind one sync on the way out.
++    Offline `collect()` allocates per-step events and resolves them behind a
++    single sync on block exit. Online mode reuses a fixed ring of pre-allocated
++    events and polls completion via `Event.query()`, adding zero GPU syncs.
+     """
+ 
+-    def __init__(self):
++    def __init__(self, online_ring_capacity: int = 32):
+         self._collecting = False
+         self._step: StepTimingEvents | None = None
+         self._batch = (False, 0, 0)
++        self._batch_has_prefill = False
+         self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
++        self._online_enabled = False
++        self._online_active = False
++        self._online_capacity = max(4, online_ring_capacity)
++        self._ring: list[StepTimingEvents] = []
++        self._ring_meta: list[tuple[bool, int, int] | None] = []
++        self._ring_head = 0
++        self._ring_tail = 0
++        self._ring_count = 0
++
++    def enable_online(self, enabled: bool = True) -> None:
++        self._online_enabled = enabled
++        self._online_active = False
++        if enabled and not self._ring:
++            self._ring = [
++                StepTimingEvents() for _ in range(self._online_capacity)
++            ]
++            self._ring_meta = [None] * self._online_capacity
++            self._ring_head = 0
++            self._ring_tail = 0
++            self._ring_count = 0
+ 
+     @contextlib.contextmanager
+     def collect(self) -> Generator[list[StepTimingSample]]:
+@@ -70,6 +93,7 @@ class StepTimingCollector:
+         """
+         samples: list[StepTimingSample] = []
+         self._collecting = True
++        self._online_active = False
+         try:
+             yield samples
+         finally:
+@@ -91,13 +115,36 @@ class StepTimingCollector:
+         )
+ 
+     def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
+-        """Costs from different execution modes must not share a cost curve."""
+-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
++        """Costs from different execution modes must not share a cost curve.
++
++        For FULL CUDA graph replay, record `num_tokens_after_padding` so online
++        samples update the exact captured graph bucket knot.
++        """
++        num_target_tokens = (
++            getattr(input_batch, "num_tokens_after_padding", input_batch.num_tokens)
++            if full_cudagraph
++            else input_batch.num_tokens
++        )
++        self._batch = (full_cudagraph, num_target_tokens, input_batch.num_reqs)
++        self._batch_has_prefill = bool(getattr(input_batch, "has_prefill", False))
+ 
+     def forward_start(self) -> None:
+         if self._collecting:
+             self._step = StepTimingEvents()
+             self._step.forward_start.record()
++            self._online_active = False
++        elif (
++            self._online_enabled
++            and not self._batch_has_prefill
++            and self._ring_count < len(self._ring)
++        ):
++            slot = self._ring[self._ring_tail]
++            self._step = slot
++            slot.forward_start.record()
++            self._online_active = True
++        else:
++            self._step = None
++            self._online_active = False
+ 
+     def forward_end(self) -> None:
+         if self._step is not None:
+@@ -111,8 +158,42 @@ class StepTimingCollector:
+         """Ends the step: only steps that reach here have a draft cost."""
+         if self._step is not None:
+             self._step.drafter_end.record()
+-            self._timed.append((self._step, self._batch))
++            if self._collecting:
++                self._timed.append((self._step, self._batch))
++            elif self._online_active:
++                self._ring_meta[self._ring_tail] = self._batch
++                self._ring_tail = (self._ring_tail + 1) % len(self._ring)
++                self._ring_count += 1
+             self._step = None
++            self._online_active = False
++
++    def poll_completed_samples(self) -> list[StepTimingSample]:
++        """Drain completed online step timings in FIFO order without GPU sync."""
++        completed: list[StepTimingSample] = []
++        while self._ring_count > 0:
++            events = self._ring[self._ring_head]
++            if not events.drafter_end.query():
++                break
++            meta = self._ring_meta[self._ring_head]
++            self._ring_meta[self._ring_head] = None
++            self._ring_head = (self._ring_head + 1) % len(self._ring)
++            self._ring_count -= 1
++            if meta is None:
++                continue
++            full_cudagraph, num_target_tokens, num_reqs = meta
++            forward_ms = events.forward_start.elapsed_time(events.forward_end)
++            drafter_ms = events.drafter_start.elapsed_time(events.drafter_end)
++            if forward_ms > 0.0 and drafter_ms >= 0.0:
++                completed.append(
++                    StepTimingSample(
++                        forward_ms,
++                        drafter_ms,
++                        num_target_tokens,
++                        num_reqs,
++                        full_cudagraph,
++                    )
++                )
++        return completed
+ 
+ 
+ class AsyncOutput(AsyncModelRunnerOutput):
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 80ce614..fae3858 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -821,6 +821,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             additional_attn_cg_support=additional_attn_cg_support,
+             copy_admitted_drafts_to_host=self.batch_sharder is not None,
+         )
++        self.step_timing.enable_online(
++            self.adaptive_verification is not None
++            and envs.VLLM_ADAPTIVE_VERIFICATION_ONLINE_ESTIMATOR
++        )
+ 
+         self.block_tables = BlockTables(
+             block_sizes=[g.block_size for g in kv_cache_groups],
+@@ -1323,16 +1327,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+     @torch.inference_mode()
+     def profile_adaptive_verification(self) -> None:
+-        """Seed adaptive verification's cost curves from timed dummy runs, which
+-        read KV context from the committed blocks."""
++        """Seed adaptive verification's cost curves from DecodePerfCache or timed
++        dummy runs, which read KV context from the committed blocks."""
+         assert self.adaptive_verification is not None
+         assert self.cudagraph_manager is not None
+-        with self.step_timing.collect() as timings:
+-            for batch in self.adaptive_verification.batches_to_profile(
+-                self.cudagraph_manager.captured_token_counts()
++        capture_sizes = self.cudagraph_manager.captured_token_counts()
++        if self.adaptive_verification.try_load_cached_cost_curves(capture_sizes):
++            for batch in self.adaptive_verification.warmup_batches_for_cache_hit(
++                capture_sizes
+             ):
+                 self._dummy_run(**batch, skip_eplb=True)
++            return
++        with self.step_timing.collect() as timings:
++            for batch in self.adaptive_verification.batches_to_profile(capture_sizes):
++                self._dummy_run(**batch, skip_eplb=True)
+         self.adaptive_verification.set_initial_cost_curves(timings)
++        self.adaptive_verification.save_cached_cost_curves(capture_sizes)
+ 
+     def _remove_request(self, req_id: str) -> bool:
+         # Call model_state.remove_request *before* req_states.remove_request
+@@ -2404,6 +2414,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         cudagraph_stats = self.execute_model_state.cudagraph_stats
+         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+         self.execute_model_state = None
++        self.step_timing.forward_end()
+ 
+         if not self.is_last_pp_rank:
+             # Non-last PP rank: hidden_states is None because this rank produced
+@@ -2539,6 +2550,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+         if self.speculator is not None:
+             assert self.sampler is not None
++            time_drafter = num_spec_tokens > 0
++            if time_drafter:
++                self.step_timing.drafter_start()
+             if isinstance(self.speculator, DraftModelSpeculator):
+                 self.speculator.prepare_propose(
+                     input_batch, num_sampled, num_rejected, self.sampler
+@@ -2563,6 +2577,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
++            if time_drafter:
++                self.step_timing.drafter_end()
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
+@@ -2574,6 +2590,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.adaptive_verification.record_confidences(
+                     self.speculator.draft_token_confidence_probs, input_batch
+                 )
++                if completed_timings := self.step_timing.poll_completed_samples():
++                    self.adaptive_verification.record_online_timings(
++                        completed_timings
++                    )
+ 
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
+diff --git a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
+index c6362dd..2bd60f2 100644
+--- a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
++++ b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
+@@ -2,9 +2,13 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Adaptive verification for DSpark speculative decoding."""
+ 
+-from collections import defaultdict
++from collections import defaultdict, deque
+ from collections.abc import Iterable, Iterator
+-from typing import TYPE_CHECKING
++import hashlib
++import json
++import os
++from pathlib import Path
++from typing import TYPE_CHECKING, Any
+ 
+ import numpy as np
+ import torch
+@@ -213,6 +217,313 @@ def build_cost_tables_from_curves(
+     return draft_table, verify_table
+ 
+ 
++class TwoLevelMedianFilter:
++    """DeepInfer two-level sliding median filter for noisy GPU step latencies.
++
++    A short window suppresses single-step jitter (GC, OS scheduling, NCCL hiccups)
++    while a long window tracks steady-state latency shifts as KV context grows.
++    """
++
++    def __init__(
++        self,
++        short_window: int = 5,
++        long_window: int = 7,
++        min_samples: int = 3,
++    ) -> None:
++        self.short_window = max(1, short_window)
++        self.long_window = max(1, long_window)
++        self.min_samples = max(1, min_samples)
++        self._short: deque[float] = deque(maxlen=self.short_window)
++        self._long: deque[float] = deque(maxlen=self.long_window)
++        self.count = 0
++
++    def update(self, value: float) -> float:
++        val = float(value)
++        self.count += 1
++        self._short.append(val)
++        short_med = float(np.median(self._short))
++        if len(self._short) == self.short_window or not self._long:
++            self._long.append(short_med)
++        else:
++            self._long[-1] = short_med
++        return self.estimate
++
++    @property
++    def ready(self) -> bool:
++        return self.count >= self.min_samples
++
++    @property
++    def estimate(self) -> float:
++        if not self._long:
++            return 0.0
++        return float(np.median(self._long))
++
++
++class OnlineRuntimeEstimator:
++    """Adapts verification and draft cost curves online from non-blocking
++    CUDA-event samples (DeepInfer OnlineRuntimeEstimator).
++
++    Observed buckets blend their two-level median estimate with the baseline
++    knot, while unobserved verification buckets scale proportionally by the
++    median observed verify ratio so live KV-cache context shifts propagate
++    smoothly across the entire step-function cost curve.
++    """
++
++    def __init__(
++        self,
++        short_window: int = 5,
++        long_window: int = 7,
++        min_samples: int = 3,
++        rebuild_interval: int = 16,
++        blend_alpha: float = 0.75,
++    ) -> None:
++        self.short_window = short_window
++        self.long_window = long_window
++        self.min_samples = min_samples
++        self.rebuild_interval = max(1, rebuild_interval)
++        self.blend_alpha = float(np.clip(blend_alpha, 0.0, 1.0))
++        self.base_draft: dict[int, float] = {}
++        self.base_verify: dict[int, float] = {}
++        self.draft_filters: dict[int, TwoLevelMedianFilter] = {}
++        self.verify_filters: dict[int, TwoLevelMedianFilter] = {}
++        self._dirty = False
++        self._steps_since_rebuild = 0
++
++    def reset_baseline(
++        self,
++        draft_curve: list[tuple[int, float]],
++        verify_curve: list[tuple[int, float]],
++    ) -> None:
++        self.base_draft = {int(k): float(v) for k, v in draft_curve}
++        self.base_verify = {int(k): float(v) for k, v in verify_curve}
++        self.draft_filters.clear()
++        self.verify_filters.clear()
++        self._dirty = False
++        self._steps_since_rebuild = 0
++
++    def _new_filter(self) -> TwoLevelMedianFilter:
++        return TwoLevelMedianFilter(
++            short_window=self.short_window,
++            long_window=self.long_window,
++            min_samples=self.min_samples,
++        )
++
++    def record_samples(self, samples: Iterable[StepTimingSample]) -> None:
++        for s in samples:
++            if s.num_target_tokens > 0 and s.forward_ms > 0.0:
++                vf = self.verify_filters.get(s.num_target_tokens)
++                if vf is None:
++                    vf = self._new_filter()
++                    self.verify_filters[s.num_target_tokens] = vf
++                vf.update(s.forward_ms)
++                if vf.ready:
++                    self._dirty = True
++            if s.full_cudagraph and s.num_reqs > 0 and s.drafter_ms >= 0.0:
++                df = self.draft_filters.get(s.num_reqs)
++                if df is None:
++                    df = self._new_filter()
++                    self.draft_filters[s.num_reqs] = df
++                df.update(s.drafter_ms)
++                if df.ready:
++                    self._dirty = True
++
++    def maybe_build_updated_curves(
++        self, force: bool = False
++    ) -> tuple[list[tuple[int, float]], list[tuple[int, float]]] | None:
++        self._steps_since_rebuild += 1
++        if not self._dirty:
++            return None
++        if not force and self._steps_since_rebuild < self.rebuild_interval:
++            return None
++        if not self.base_draft or not self.base_verify:
++            return None
++
++        self._dirty = False
++        self._steps_since_rebuild = 0
++        alpha = self.blend_alpha
++
++        # Compute global context-shift ratio from observed verify buckets that
++        # coincide with baseline knots.
++        ratios: list[float] = []
++        for k, vf in self.verify_filters.items():
++            if vf.ready and k in self.base_verify and self.base_verify[k] > 1e-6:
++                ratios.append(vf.estimate / self.base_verify[k])
++        verify_scale = (
++            float(np.clip(np.median(ratios), 0.35, 4.0)) if ratios else 1.0
++        )
++
++        draft_ratios: list[float] = []
++        for k, df in self.draft_filters.items():
++            if df.ready and k in self.base_draft and self.base_draft[k] > 1e-6:
++                draft_ratios.append(df.estimate / self.base_draft[k])
++        draft_scale = (
++            float(np.clip(np.median(draft_ratios), 0.35, 4.0))
++            if draft_ratios
++            else 1.0
++        )
++
++        updated_verify: dict[int, float] = {
++            k: v * verify_scale for k, v in self.base_verify.items()
++        }
++        for k, vf in self.verify_filters.items():
++            if not vf.ready:
++                continue
++            if k in updated_verify:
++                updated_verify[k] = (
++                    alpha * vf.estimate + (1.0 - alpha) * updated_verify[k]
++                )
++            else:
++                updated_verify[k] = vf.estimate
++
++        updated_draft: dict[int, float] = {
++            k: v * draft_scale for k, v in self.base_draft.items()
++        }
++        for k, df in self.draft_filters.items():
++            if not df.ready:
++                continue
++            if k in updated_draft:
++                updated_draft[k] = (
++                    alpha * df.estimate + (1.0 - alpha) * updated_draft[k]
++                )
++            else:
++                updated_draft[k] = df.estimate
++
++        draft_curve = sorted(updated_draft.items())
++        verify_curve = sorted(updated_verify.items())
++        return draft_curve, verify_curve
++
++
++class DecodePerfCache:
++    """Persistent disk cache for AdaptiveVerification initial cost curves
++    (DeepInfer DecodePerfCache).
++
++    Avoids repeating ~250 dummy verification/draft profiling runs on warm
++    starts while keyed strictly on GPU, model, TP/PP/DP/EP, quantization,
++    speculator, and CUDA graph capture sizes.
++    """
++
++    SCHEMA_VERSION = 1
++
++    def __init__(self, cache_dir: str | Path | None = None) -> None:
++        default_dir = os.path.join(
++            envs.VLLM_CACHE_ROOT, "adaptive_verification_perf_cache"
++        )
++        self.cache_dir = Path(cache_dir) if cache_dir is not None else Path(default_dir)
++
++    @classmethod
++    def build_key(
++        cls,
++        vllm_config: "VllmConfig",
++        device: torch.device,
++        capture_sizes: list[int],
++    ) -> tuple[str, dict[str, Any]]:
++        device_name = "cpu"
++        device_cap = "0.0"
++        if device.type == "cuda" and torch.cuda.is_available():
++            dev_idx = (
++                device.index
++                if device.index is not None
++                else torch.cuda.current_device()
++            )
++            device_name = torch.cuda.get_device_name(dev_idx)
++            cap = torch.cuda.get_device_capability(dev_idx)
++            device_cap = f"{cap[0]}.{cap[1]}"
++
++        mc = vllm_config.model_config
++        cc = vllm_config.cache_config
++        pc = vllm_config.parallel_config
++        sc = vllm_config.speculative_config
++        shc = vllm_config.scheduler_config
++        meta: dict[str, Any] = {
++            "schema_version": cls.SCHEMA_VERSION,
++            "device_name": device_name,
++            "device_capability": device_cap,
++            "torch_version": torch.__version__,
++            "model": getattr(mc, "model", ""),
++            "dtype": str(getattr(mc, "dtype", "")),
++            "quantization": getattr(mc, "quantization", None),
++            "kv_cache_dtype": str(getattr(cc, "cache_dtype", "")),
++            "block_size": getattr(cc, "block_size", None),
++            "tp_size": getattr(pc, "tensor_parallel_size", 1),
++            "pp_size": getattr(pc, "pipeline_parallel_size", 1),
++            "dp_size": getattr(pc, "data_parallel_size", 1),
++            "ep_enabled": bool(getattr(pc, "enable_expert_parallel", False)),
++            "spec_method": getattr(sc, "method", None) if sc is not None else None,
++            "spec_model": getattr(sc, "model", None) if sc is not None else None,
++            "num_speculative_tokens": (
++                getattr(sc, "num_speculative_tokens", None)
++                if sc is not None
++                else None
++            ),
++            "draft_lm_head_quantization": (
++                getattr(sc, "draft_lm_head_quantization", None)
++                if sc is not None
++                else None
++            ),
++            "profile_context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
++            "capture_sizes": list(capture_sizes),
++            "max_num_reqs": getattr(shc, "max_num_seqs", None),
++            "max_num_batched_tokens": getattr(shc, "max_num_batched_tokens", None),
++        }
++        digest = hashlib.sha256(
++            json.dumps(meta, sort_keys=True, default=str).encode("utf-8")
++        ).hexdigest()[:24]
++        return digest, meta
++
++    def _entry_path(self, key: str) -> Path:
++        return self.cache_dir / f"perf_curves_v{self.SCHEMA_VERSION}_{key}.json"
++
++    def load(
++        self, key: str
++    ) -> tuple[list[tuple[int, float]], list[tuple[int, float]]] | None:
++        path = self._entry_path(key)
++        if not path.is_file():
++            return None
++        try:
++            payload = json.loads(path.read_text(encoding="utf-8"))
++            if payload.get("schema_version") != self.SCHEMA_VERSION:
++                return None
++            draft_curve = [
++                (int(k), float(v)) for k, v in payload["draft_curve"]
++            ]
++            verify_curve = [
++                (int(k), float(v)) for k, v in payload["verify_curve"]
++            ]
++            if not draft_curve or not verify_curve:
++                return None
++            return draft_curve, verify_curve
++        except (OSError, ValueError, KeyError, TypeError) as exc:
++            logger.warning("Ignoring unreadable DecodePerfCache entry %s: %s", path, exc)
++            return None
++
++    def save(
++        self,
++        key: str,
++        metadata: dict[str, Any],
++        draft_curve: list[tuple[int, float]],
++        verify_curve: list[tuple[int, float]],
++    ) -> Path | None:
++        if not draft_curve or not verify_curve:
++            return None
++        try:
++            self.cache_dir.mkdir(parents=True, exist_ok=True)
++            path = self._entry_path(key)
++            tmp_path = path.with_suffix(f".json.tmp.{os.getpid()}")
++            payload = {
++                "schema_version": self.SCHEMA_VERSION,
++                "key": key,
++                "metadata": metadata,
++                "draft_curve": [[int(k), float(v)] for k, v in draft_curve],
++                "verify_curve": [[int(k), float(v)] for k, v in verify_curve],
++            }
++            tmp_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
++            os.replace(tmp_path, path)
++            return path
++        except OSError as exc:
++            logger.warning("Failed to save DecodePerfCache entry: %s", exc)
++            return None
++
++
+ class AdmittedDraftCounts:
+     """Per-request admitted draft counts, in flight to the host."""
+ 
+@@ -235,6 +546,8 @@ class AdaptiveVerificationManager:
+         max_total_logits: int,
+         copy_admitted_drafts_to_host: bool = False,
+         max_concurrent_batches: int = 2,
++        vllm_config: "VllmConfig | None" = None,
++        perf_cache: DecodePerfCache | None = None,
+     ):
+         self.req_states = req_states
+         self.num_speculative_steps = req_states.num_speculative_steps
+@@ -296,6 +609,11 @@ class AdaptiveVerificationManager:
+         self._stale_idx = 0
+         for slot in self._stale_confidences:
+             slot.np.fill(1.0)
++        self._vllm_config = vllm_config
++        self._perf_cache = perf_cache if perf_cache is not None else DecodePerfCache()
++        self._base_draft_curve: list[tuple[int, float]] = []
++        self._base_verify_curve: list[tuple[int, float]] = []
++        self._online_estimator = OnlineRuntimeEstimator()
+ 
+     def warmup_budget_kernel(self) -> None:
+         """JIT the draft-budget kernel so the first binding step doesn't compile."""
+@@ -357,6 +675,25 @@ class AdaptiveVerificationManager:
+         )
+         self.set_cost_curves(draft_curve, verify_curve)
+ 
++    def _apply_cost_curves_local(
++        self,
++        draft_curve: list[tuple[int, float]],
++        verify_curve: list[tuple[int, float]],
++        *,
++        reset_baseline: bool = True,
++    ) -> None:
++        self.cost_tables = build_cost_tables_from_curves(
++            draft_curve,
++            verify_curve,
++            self.req_states.max_num_reqs,
++            self.req_states.max_num_batched_tokens,
++            self._cudagraph_limit,
++        )
++        if reset_baseline:
++            self._base_draft_curve = list(draft_curve)
++            self._base_verify_curve = list(verify_curve)
++            self._online_estimator.reset_baseline(draft_curve, verify_curve)
++
+     def set_cost_curves(
+         self,
+         draft_curve: list[tuple[int, float]],
+@@ -371,14 +708,94 @@ class AdaptiveVerificationManager:
+                 "`enable_adaptive_verification=false` in the speculative config to "
+                 "verify a fixed number of drafts instead."
+             )
+-        self.cost_tables = build_cost_tables_from_curves(
+-            draft_curve,
+-            verify_curve,
+-            self.req_states.max_num_reqs,
+-            self.req_states.max_num_batched_tokens,
+-            self._cudagraph_limit,
++        self._apply_cost_curves_local(
++            draft_curve, verify_curve, reset_baseline=True
++        )
++        logger.debug("Adaptive verification cost tables: %s", self.cost_tables)
++
++    def warmup_batches_for_cache_hit(
++        self, capture_sizes: list[int]
++    ) -> list[dict[str, int]]:
++        """Minimal untimed dummy-run batches on DecodePerfCache hit so workspace
++        sizing and piecewise shapes are warmed before lock_workspace()."""
++        max_num_tokens = self.req_states.max_num_batched_tokens
++        warmup_tokens: list[int] = []
++        if capture_sizes:
++            warmup_tokens.append(capture_sizes[-1])
++        if max_num_tokens > 0 and max_num_tokens not in warmup_tokens:
++            warmup_tokens.append(max_num_tokens)
++        ctx = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
++        return [{"num_tokens": n, "context_len": ctx} for n in warmup_tokens]
++
++    def try_load_cached_cost_curves(self, capture_sizes: list[int]) -> bool:
++        self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
++        if (
++            not envs.VLLM_ADAPTIVE_VERIFICATION_USE_CACHE
++            or self._vllm_config is None
++        ):
++            return False
++        tp_group = get_tp_group()
++        loaded: tuple[list[tuple[int, float]], list[tuple[int, float]]] | None = None
++        key = ""
++        if tp_group.rank_in_group == 0:
++            key, _ = self._perf_cache.build_key(
++                self._vllm_config, self.req_states.device, capture_sizes
++            )
++            loaded = self._perf_cache.load(key)
++        loaded = tp_group.broadcast_object(loaded, src=0)
++        if loaded is None:
++            return False
++        draft_curve, verify_curve = loaded
++        self._apply_cost_curves_local(
++            draft_curve, verify_curve, reset_baseline=True
++        )
++        if tp_group.rank_in_group == 0:
++            logger.info(
++                "Loaded AdaptiveVerification cost curves from DecodePerfCache (key=%s)",
++                key,
++            )
++        return True
++
++    def save_cached_cost_curves(self, capture_sizes: list[int]) -> None:
++        if (
++            not envs.VLLM_ADAPTIVE_VERIFICATION_USE_CACHE
++            or self._vllm_config is None
++            or not self._base_draft_curve
++            or not self._base_verify_curve
++        ):
++            return
++        if get_tp_group().rank_in_group != 0:
++            return
++        key, meta = self._perf_cache.build_key(
++            self._vllm_config, self.req_states.device, capture_sizes
++        )
++        saved_path = self._perf_cache.save(
++            key, meta, self._base_draft_curve, self._base_verify_curve
++        )
++        if saved_path is not None:
++            logger.info(
++                "Saved AdaptiveVerification cost curves to DecodePerfCache (%s)",
++                saved_path,
++            )
++
++    def record_online_timings(self, samples: Iterable[StepTimingSample]) -> None:
++        estimator = getattr(self, "_online_estimator", None)
++        if estimator is None or not envs.VLLM_ADAPTIVE_VERIFICATION_ONLINE_ESTIMATOR:
++            return
++        estimator.record_samples(samples)
++
++    def maybe_refresh_online_cost_tables(self, *, force: bool = False) -> bool:
++        estimator = getattr(self, "_online_estimator", None)
++        if estimator is None or not envs.VLLM_ADAPTIVE_VERIFICATION_ONLINE_ESTIMATOR:
++            return False
++        updated = estimator.maybe_build_updated_curves(force=force)
++        if updated is None:
++            return False
++        draft_curve, verify_curve = updated
++        self._apply_cost_curves_local(
++            draft_curve, verify_curve, reset_baseline=False
+         )
+-        logger.debug("DSpark cost tables: %s", self.cost_tables)
++        return True
+ 
+     def record_confidences(
+         self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
+@@ -418,6 +835,8 @@ class AdaptiveVerificationManager:
+         reallocation that follow in the same batch order.
+         """
+         assert self.cost_tables is not None
++        if getattr(get_tp_group(), "rank_in_group", 0) == 0:
++            self.maybe_refresh_online_cost_tables()
+         num_reqs = scheduled_tokens.shape[0]
+         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
+         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
+@@ -654,4 +1073,5 @@ def maybe_create_adaptive_verification_manager(
+         max_total_logits=max_total_logits,
+         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
+         max_concurrent_batches=vllm_config.max_concurrent_batches,
++        vllm_config=vllm_config,
+     )
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/config.py b/vllm/v1/worker/gpu/spec_decode/dflash/config.py
+index 006e293..14d5ae9 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/config.py
+@@ -6,7 +6,10 @@ import torch
+ 
+ from vllm.logger import init_logger
+ from vllm.platforms import current_platform
+-from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config
++from vllm.v1.worker.gpu.spec_decode.eagle.config import (
++    check_draft_lm_head_quantization,
++    wrap_eagle_hf_config,
++)
+ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+     DraftModelSpeculatorConfig,
+     _get_draft_declared_config_class,
+@@ -23,6 +26,9 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
+     speculator_class = (
+         "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator"
+     )
++    supported_options = DraftModelSpeculatorConfig.supported_options | {
++        "draft_lm_head_quantization"
++    }
+     uses_target_hidden_states = True
+     parallel_drafting = True
+     supports_watermarking = True
+@@ -57,6 +63,10 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
+         cls.resolve_draft_dtype(spec)
+         wrap_eagle_hf_config(spec, cls.base_method)
+ 
++    @classmethod
++    def apply_options(cls, spec: "SpeculativeConfig") -> None:
++        check_draft_lm_head_quantization(spec)
++
+     @classmethod
+     def resolve_draft_dtype(cls, spec: "SpeculativeConfig") -> None:
+         """Keep a bfloat16 draft in bfloat16 next to a float16 target, where
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index 075af34..9fff137 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -10,9 +10,9 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.model_loader import get_model
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+-    _should_share,
+     get_target_lm_head,
+     maybe_share_target_embed,
++    share_target_lm_head,
+ )
+ 
+ 
+@@ -82,19 +82,16 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
+ 
+     target_lm_head = get_target_lm_head(target_model, target_language_model)
+-    draft_lm_head = getattr(dflash_model, "lm_head", None)
+-    if (
+-        target_lm_head is not None
+-        and not getattr(dflash_model.config, "has_own_lm_head", False)
+-        and _should_share(
+-            dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
+-        )
+-    ):
+-        if draft_lm_head is not None:
+-            del dflash_model.lm_head
+-        dflash_model.lm_head = target_lm_head
+-        # The shared head keeps the target's head dtype when the draft runs in
+-        # its own dtype; DFlashSpeculator.to_head_dtype casts its input.
++    installed_head = share_target_lm_head(
++        dflash_model,
++        target_lm_head,
++        speculative_config.draft_lm_head_quantization,
++        can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
++    )
++    if installed_head is target_lm_head and target_lm_head is not None:
++        # The unquantized shared head keeps the target's head dtype when the
++        # draft runs in its own dtype; DFlashSpeculator.to_head_dtype casts its
++        # input. Online-quantized copies run directly in the draft's model dtype.
+         for module in dflash_model.modules():
+             if isinstance(module, LogitsProcessor):
+                 module.head_dtype = vllm_config.model_config.head_dtype
+-- 
+2.34.1
+

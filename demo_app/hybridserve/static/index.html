@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HybridServe Studio — Speculative Serving &amp; RLVR Determinism Inspector</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --card: #ffffff;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --blue: #1d4ed8;
+    --blue-bg: #eff6ff;
+    --emerald: #047857;
+    --emerald-bg: #ecfdf5;
+    --emerald-bd: #6ee7b7;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --amber-bd: #fcd34d;
+    --rose: #be123c;
+    --rose-bg: #fff1f2;
+    --rose-bd: #fda4af;
+    --slate-bg: #f8fafc;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 12px 16px;
+    line-height: 1.35;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #0f172a;
+    color: #fff;
+    padding: 10px 16px;
+    border-radius: 8px;
+    margin-bottom: 10px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    white-space: nowrap;
+  }
+  .brand-title-col {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.18;
+  }
+  .brand-badge {
+    background: #2563eb;
+    color: #fff;
+    font-weight: 700;
+    font-size: 12.5px;
+    padding: 4px 8px;
+    border-radius: 5px;
+    letter-spacing: 0.3px;
+  }
+  .brand h1 {
+    font-size: 15.5px;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+  }
+  .brand span.sub {
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+  .controls-bar {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .pill-select {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #f8fafc;
+    padding: 4px 8px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .status-dot {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: #064e3b;
+    border: 1px solid #059669;
+    color: #a7f3d0;
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 9px 12px;
+  }
+  .kpi-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--text);
+    margin-top: 2px;
+  }
+  .kpi-delta {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--emerald);
+    margin-top: 1px;
+  }
+  .main-grid {
+    display: grid;
+    grid-template-columns: 1.28fr 1fr;
+    gap: 12px;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 7px;
+  }
+  .panel-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: #0f172a;
+  }
+  .panel-tag {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--blue-bg);
+    color: var(--blue);
+    border: 1px solid #bfdbfe;
+  }
+  .prompt-box {
+    background: var(--slate-bg);
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12.5px;
+  }
+  .prompt-box strong { color: #1e40af; }
+  .legend {
+    display: flex;
+    gap: 12px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    display: inline-block;
+  }
+  .step-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .step-row {
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 7px 9px;
+    background: #fcfdff;
+    cursor: pointer;
+  }
+  .step-row.active {
+    border-color: #2563eb;
+    background: #f8fbff;
+    box-shadow: 0 0 0 1px #93c5fd;
+  }
+  .step-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #334155;
+    margin-bottom: 5px;
+  }
+  .tokens-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .tok {
+    display: inline-flex;
+    flex-direction: column;
+    padding: 3px 7px;
+    border-radius: 5px;
+    font-family: "SFMono-Regular", Consolas, Menlo, monospace;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .tok small {
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 10px;
+    font-weight: 600;
+    opacity: 0.9;
+  }
+  .tok.anchor {
+    background: var(--amber-bg);
+    border: 1px solid var(--amber-bd);
+    color: var(--amber);
+  }
+  .tok.accepted {
+    background: var(--emerald-bg);
+    border: 1px solid var(--emerald-bd);
+    color: var(--emerald);
+  }
+  .tok.rejected, .tok.pruned {
+    background: var(--rose-bg);
+    border: 1px dashed var(--rose-bd);
+    color: var(--rose);
+  }
+  .tok.pruned .t-txt, .tok.rejected .t-txt {
+    text-decoration: line-through;
+  }
+  .inspector-drawer {
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 10px;
+  }
+  .right-col {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .slider-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    background: var(--slate-bg);
+    border: 1px solid #e2e8f0;
+    padding: 7px 9px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .slider-row input[type=range] {
+    width: 100%;
+    margin-top: 3px;
+  }
+  table.audit-tbl {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.8px;
+  }
+  table.audit-tbl th, table.audit-tbl td {
+    padding: 5px 7px;
+    border-bottom: 1px solid #e2e8f0;
+    text-align: left;
+  }
+  table.audit-tbl th {
+    background: #f8fafc;
+    color: #334155;
+    font-weight: 700;
+  }
+  .pass-pill {
+    background: var(--emerald-bg);
+    color: var(--emerald);
+    border: 1px solid var(--emerald-bd);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-weight: 700;
+    font-size: 11px;
+  }
+  .fail-pill {
+    background: var(--rose-bg);
+    color: var(--rose);
+    border: 1px solid var(--rose-bd);
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-weight: 700;
+    font-size: 11px;
+  }
+  .ring-footer {
+    display: flex;
+    justify-content: space-between;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 11.8px;
+    font-weight: 600;
+    color: #1e3a8a;
+  }
+  /* High-legibility compact layout (?paper=1) for full-width A4 print figure */
+  body.paper-fig { padding: 6px 8px; line-height: 1.22; }
+  body.paper-fig .topbar { padding: 6px 10px; margin-bottom: 6px; }
+  body.paper-fig .brand span.sub { display: none; }
+  body.paper-fig .brand h1 { font-size: 15.5px; }
+  body.paper-fig .brand-badge { font-size: 12px; padding: 3px 6px; }
+  body.paper-fig .controls-bar { gap: 5px; }
+  body.paper-fig .pill-select, body.paper-fig .status-dot { font-size: 11.8px; padding: 3px 6px; }
+  /* High-legibility compact layout (?paper=1 at 835px viewport -> 1 CSS px = 0.516 pt on A4 @ 0.95\textwidth;
+     minimum visible font size is 13.8px CSS = 7.12 pt physical on A4 paper) */
+  body.paper-fig { padding: 5px 7px; line-height: 1.18; background: #f4f6f9; }
+  body.paper-fig .topbar { padding: 5px 8px; margin-bottom: 5px; }
+  body.paper-fig .brand span.sub, body.paper-fig #modelSelect { display: none; }
+  body.paper-fig .brand h1 { font-size: 15.5px; }
+  body.paper-fig .brand-badge { font-size: 13.8px; padding: 2px 6px; }
+  body.paper-fig .controls-bar { gap: 5px; }
+  body.paper-fig .pill-select { max-width: 185px; }
+  body.paper-fig .pill-select, body.paper-fig .status-dot { font-size: 13.8px; padding: 2px 6px; white-space: nowrap; }
+  body.paper-fig .kpi-row { grid-template-columns: repeat(4, 1fr); gap: 5px; margin-bottom: 5px; }
+  body.paper-fig .kpi-row .kpi:nth-child(5) { display: none; }
+  body.paper-fig .kpi { padding: 4px 7px; }
+  body.paper-fig .kpi-label { font-size: 13.8px; letter-spacing: 0px; text-transform: none; }
+  body.paper-fig .kpi-val { font-size: 19px; margin-top: 1px; }
+  body.paper-fig .kpi-delta { font-size: 13.8px; }
+  body.paper-fig .main-grid { grid-template-columns: 1.06fr 1fr; gap: 6px; }
+  body.paper-fig .panel { padding: 5px 8px; gap: 4px; }
+  body.paper-fig .panel-header { padding-bottom: 3px; }
+  body.paper-fig .panel-title { font-size: 14.5px; }
+  body.paper-fig .panel-tag { font-size: 13.8px; padding: 2px 5px; white-space: nowrap; }
+  body.paper-fig .prompt-box { padding: 4px 7px; font-size: 13.8px; }
+  body.paper-fig .legend { font-size: 13.8px; gap: 6px; }
+  body.paper-fig .step-list { gap: 4px; }
+  body.paper-fig .step-row { display: none; padding: 4px 6px; }
+  body.paper-fig .step-row.active { display: block; }
+  body.paper-fig .step-meta { font-size: 13.8px; margin-bottom: 3px; }
+  body.paper-fig .tokens-wrap { gap: 4px; }
+  body.paper-fig .tok { padding: 2px 5px; font-size: 14px; }
+  body.paper-fig .tok small { font-size: 13.8px; }
+  body.paper-fig .inspector-drawer { padding: 4px 7px; font-size: 13.8px; grid-template-columns: 1fr; gap: 3px; }
+  body.paper-fig .right-col { gap: 5px; }
+  body.paper-fig .slider-row { display: none; }
+  body.paper-fig table.audit-tbl { font-size: 13.8px; }
+  body.paper-fig table.audit-tbl th, body.paper-fig table.audit-tbl td { padding: 2.5px 4px; }
+  body.paper-fig .pass-pill, body.paper-fig .fail-pill { font-size: 13.8px; padding: 1px 4px; }
+  body.paper-fig .ring-footer { padding: 4px 6px; font-size: 13.8px; display: block; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span class="brand-badge">HybridServe v0.2</span>
+      <div class="brand-title-col">
+        <h1>HybridServe Studio</h1>
+        <span class="sub">Speculative Block-Diffusion &amp; RLVR Determinism Inspector</span>
+      </div>
+    </div>
+    <div class="controls-bar">
+      <select class="pill-select" id="modelSelect">
+        <option>Target: Qwen4-35B-A3B-FP8 (40L Hybrid)</option>
+      </select>
+      <select class="pill-select" id="drafterSelect" onchange="changeDrafter()">
+        <option value="dspark_64m">Drafter: DSpark-64M (Markov + ConfHead)</option>
+        <option value="dflash2_static">Drafter: DFlash2 Static (k=7)</option>
+        <option value="vllm_mtp3">Drafter: Stock vLLM MTP3 (k=3)</option>
+      </select>
+      <select class="pill-select" id="presetSelect" onchange="updatePreset()">
+        <option value="interactive">Preset: Interactive + Sparse Cache</option>
+        <option value="long-context-sla">Preset: 16K Target Quota (14 ms)</option>
+        <option value="rlvr-deterministic">Preset: RLVR Batch-Invariant</option>
+        <option value="rlvr-ring-cache">Preset: 128-Tok State Ring Cache</option>
+        <option value="dp-ep-cluster">Preset: 2xH100 DP=2+EP=2 Sync</option>
+      </select>
+      <span class="status-dot" id="modeBadge">&#9679; Replay: H100 Archive &middot; 0 Syncs</span>
+    </div>
+  </div>
+
+  <div class="kpi-row">
+    <div class="kpi">
+      <div class="kpi-label">Interactive Decode (c=1)</div>
+      <div class="kpi-val" id="kpiTps">714.1 tok/s</div>
+      <div class="kpi-delta" id="kpiTpsSub">TPOT 1.32 ms (2.75&times; vs vLLM AR)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Mean Accepted Block (&tau;)</div>
+      <div class="kpi-val" id="kpiTau">5.51 tok/step</div>
+      <div class="kpi-delta" id="kpiTauSub">+0.71 tok vs DFlash2-Adapt &middot; ECE 0.0059</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Sparse Draft Logit Cache</div>
+      <div class="kpi-val">262.1 KB</div>
+      <div class="kpi-delta">970&times; @ K=128 (32.8 KB @ DSpark K=16)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">16K Mixed-Load P99 ITL</div>
+      <div class="kpi-val">14.39 ms</div>
+      <div class="kpi-delta">5.29 s wall (-95.8% vs 343.0 ms)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">RLVR Rollout Invariance</div>
+      <div class="kpi-val">100.0% Match</div>
+      <div class="kpi-delta">|&Delta; logprob| = 0.0000 (BS=1..16)</div>
+    </div>
+  </div>
+
+  <div class="main-grid">
+    <!-- Left Panel: Block-Diffusion Token Acceptance Inspector -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">(A) Illustrative Block-Diffusion Walkthrough (H100-Calibrated)</div>
+        <div class="panel-tag" id="drafterTag">Single-Pass 5L Drafter &middot; k_max = 7</div>
+      </div>
+
+      <div class="prompt-box">
+        <strong>Prompt:</strong> Solve over Z+: find the smallest positive integer <code>n</code> such that <code>7n &equiv; 1 (mod 30)</code> and compute <code>S = n^2 + 3n</code>.
+      </div>
+
+      <div class="legend">
+        <span><i class="swatch" style="background:#fde68a;border:1px solid #f59e0b"></i> Target Anchor / Bonus Token</span>
+        <span><i class="swatch" style="background:#a7f3d0;border:1px solid #10b981"></i> Accepted DSpark Draft (c_j, &Delta;Markov)</span>
+        <span><i class="swatch" style="background:#fecdd3;border:1px dashed #f43f5e"></i> GPU-Pruned (S_j &lt; S_cut) / Rejected</span>
+      </div>
+
+      <div class="step-list" id="stepList"></div>
+
+      <div class="inspector-drawer" id="stepDetail">
+        <div>
+          <strong>Selected Block #3 Diagnostics (GPU Cumulative-Survival Cut):</strong><br/>
+          Cumulative survival <code>S_j = &prod;_{m&le;j} c_m</code> dropped from <code>S_5 = 0.72</code> to <code>S_6 = 0.21</code> (<code>c_6=0.29</code>) and <code>S_7 = 0.05</code>, ranking below the binary-searched step budget cutoff; GPU kernel truncated query <code>1+7 &rarr; 1+5</code> without host sync.
+        </div>
+        <div>
+          <strong>Markov w1/w2 Edge Rerank @ pos j=5 (<code>" n=13."</code>):</strong><br/>
+          DFlash2 prior rank #2 (<code>p=0.41</code>) promoted to #1 (<code>score +0.18</code>) conditioned on <code>"3 &times; 30 + 1,"</code>; accepted losslessly by Qwen4-35B target.
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Column: Roofline SLA Profiler + RLVR Determinism Auditor -->
+    <div class="right-col">
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">(B) Roofline Prefill Quota &amp; Surrogate Budget Explorer k*(B, L_kv)</div>
+          <div class="panel-tag" id="simSummary">Surrogate k* = 4 &middot; Est: 3,153 tok/s</div>
+        </div>
+
+        <div class="slider-row">
+          <label>Concurrency B: <span id="lblB">16</span>
+            <input type="range" id="rngB" min="1" max="32" value="16" oninput="refreshSim()" />
+          </label>
+          <label>KV Context L: <span id="lblL">4,096</span>
+            <input type="range" id="rngL" min="512" max="16384" step="512" value="4096" oninput="refreshSim()" />
+          </label>
+          <label>Survival Cut S_cut: <span id="lblC">0.35</span>
+            <input type="range" id="rngC" min="0.15" max="0.75" step="0.05" value="0.35" oninput="refreshSim()" />
+          </label>
+        </div>
+
+        <svg id="slaSvg" viewBox="0 0 520 148" width="100%" height="148" style="background:#fcfdff;border:1px solid #e2e8f0;border-radius:6px">
+          <!-- Left mini chart: 16K Mixed Prefill/Decode P99 ITL -->
+          <text x="10" y="19" font-size="14" font-weight="700" fill="#0f172a">16K Mixed P99 ITL (ms)</text>
+          <line x1="18" y1="118" x2="248" y2="118" stroke="#94a3b8" stroke-width="1.2"/>
+          <!-- Stock unchunked bar -->
+          <rect x="30" y="36" width="44" height="82" rx="3" fill="#fda4af" stroke="#e11d48"/>
+          <text x="52" y="31" font-size="13" font-weight="700" text-anchor="middle" fill="#be123c">343.0</text>
+          <text x="52" y="137" font-size="12.5" font-weight="600" text-anchor="middle" fill="#334155">Unchunk</text>
+          <!-- Loose 34ms bar -->
+          <rect x="108" y="92" width="44" height="26" rx="3" fill="#fde68a" stroke="#d97706"/>
+          <text x="130" y="87" font-size="13" font-weight="700" text-anchor="middle" fill="#b45309">104.1</text>
+          <text x="130" y="137" font-size="12.5" font-weight="600" text-anchor="middle" fill="#334155">34ms</text>
+          <!-- HybridServe 14ms target quota bar -->
+          <rect x="186" y="113" width="44" height="5" rx="2" fill="#6ee7b7" stroke="#047857"/>
+          <text x="208" y="93" font-size="13.2" font-weight="800" text-anchor="middle" fill="#047857">14.38</text>
+          <text x="208" y="108" font-size="12.2" font-weight="700" text-anchor="middle" fill="#047857">(-95.8%)</text>
+          <text x="208" y="137" font-size="12.5" font-weight="700" text-anchor="middle" fill="#047857">14ms SLA</text>
+
+          <!-- Divider -->
+          <line x1="258" y1="10" x2="258" y2="140" stroke="#cbd5e1" stroke-width="1.2"/>
+
+          <!-- Right mini chart: Concurrency Throughput Scaling -->
+          <text x="266" y="19" font-size="14" font-weight="700" fill="#0f172a">Throughput (tok/s, c=1&rarr;32)</text>
+          <text x="266" y="36" font-size="12.4" font-weight="700" fill="#047857">&#9644; DSpark (3,966)</text>
+          <text x="392" y="36" font-size="12.4" font-weight="700" fill="#b91c1c">-- SGL-DF2 (3,402)</text>
+          <line x1="278" y1="118" x2="508" y2="118" stroke="#94a3b8" stroke-width="1.2"/>
+          <!-- SGLang DFlash2 curve -->
+          <polyline fill="none" stroke="#dc2626" stroke-width="2.2" stroke-dasharray="4,3"
+            points="292,108 358,72 426,70 494,59" />
+          <!-- vLLM AR curve -->
+          <polyline fill="none" stroke="#64748b" stroke-width="1.9"
+            points="292,113 358,97 426,87 494,72" />
+          <!-- HybridServe DSpark single-run curve (714 -> 2629 -> 3116 -> 3966) -->
+          <polyline fill="none" stroke="#059669" stroke-width="2.8"
+            points="292,104 358,73 426,63 494,46" />
+          <circle cx="292" cy="104" r="3.4" fill="#059669"/>
+          <circle cx="358" cy="73" r="3.4" fill="#059669"/>
+          <circle cx="426" cy="63" r="3.4" fill="#059669"/>
+          <circle cx="494" cy="46" r="3.4" fill="#059669"/>
+          <text x="504" y="88" font-size="12.2" font-weight="600" text-anchor="end" fill="#475569">vLLM AR (2,697)</text>
+          <text x="292" y="137" font-size="12.5" text-anchor="middle" fill="#334155">c=1</text>
+          <text x="358" y="137" font-size="12.5" text-anchor="middle" fill="#334155">c=8</text>
+          <text x="426" y="137" font-size="12.5" text-anchor="middle" fill="#334155">c=16</text>
+          <text x="494" y="137" font-size="12.5" text-anchor="middle" fill="#334155">c=32</text>
+        </svg>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div class="panel-title">(C) RLVR Batch-Invariance &amp; Separate 128-Token Ring-Cache Audit</div>
+          <div class="panel-tag">40L GDN + ShortConv + QSA + 4-Stream HC</div>
+        </div>
+
+        <table class="audit-tbl">
+          <thead>
+            <tr>
+              <th>Execution Mode &amp; Batch Pair</th>
+              <th>Exact Match</th>
+              <th>Max |&Delta; logprob|</th>
+              <th>First Split</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Standard (<code>INVARIANT=0</code>, BS=1 vs 8)</td>
+              <td>1 / 8 (12.5%)</td>
+              <td>2.4279</td>
+              <td>Step #3</td>
+              <td><span class="fail-pill">DRIFT</span></td>
+            </tr>
+            <tr>
+              <td>Standard (<code>INVARIANT=0</code>, BS=1 vs 16)</td>
+              <td>0 / 8 (0.0%)</td>
+              <td>2.9367</td>
+              <td>Step #1</td>
+              <td><span class="fail-pill">DRIFT</span></td>
+            </tr>
+            <tr>
+              <td><strong>HybridServe (<code>INVARIANT=1</code>, BS=1 vs 8)</strong></td>
+              <td><strong>8 / 8 (100%)</strong></td>
+              <td><strong>0.0000</strong></td>
+              <td><strong>None</strong></td>
+              <td><span class="pass-pill">BITWISE</span></td>
+            </tr>
+            <tr>
+              <td><strong>HybridServe (<code>INVARIANT=1</code>, BS=1 vs 16)</strong></td>
+              <td><strong>8 / 8 (100%)</strong></td>
+              <td><strong>0.0000</strong></td>
+              <td><strong>None</strong></td>
+              <td><span class="pass-pill">BITWISE</span></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="ring-footer" id="presetCmdBar">
+          <span>Separate Ring-Cache Eval (<code>INV=0</code>, G=8, 820-tok): <strong>93.7% hit</strong> (6/8 match)</span>
+          <span>Warm Group-8 TTFT: <strong>358.1 &rarr; 155.7 ms (2.30&times;)</strong> &middot; 2.56&ndash;2.72 TB/s (36L slice)</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+let STEPS = [
+  {
+    step: 1, budget_k: 7, accepted_k: 6, verify_ms: 3.69,
+    detailLeft: "<strong>Selected Block #1 Diagnostics:</strong><br/>Accepted 6/7 draft tokens in 1 pass; pos j=7 (<code>\" 15)\"</code>, c_7=0.34) rejected by lossless sampler and replaced by target bonus token <code>\" 30).\"</code>.",
+    detailRight: "<strong>Markov w1/w2 Edge Rerank @ pos j=4 (<code>\" &equiv;\"</code>):</strong><br/>Transition score +0.14 aligned modular congruence notation with prompt syntax.",
+    tokens: [
+      {tok: "We", role: "anchor", sub: "anchor"},
+      {tok: " need", role: "accepted", sub: "c=.97 +0.04"},
+      {tok: " 7", role: "accepted", sub: "c=.95 +0.06"},
+      {tok: "n", role: "accepted", sub: "c=.96 +0.09"},
+      {tok: " ≡", role: "accepted", sub: "c=.91 M2+0.14"},
+      {tok: " 1", role: "accepted", sub: "c=.94 +0.08"},
+      {tok: " (mod", role: "accepted", sub: "c=.88 +0.11"},
+      {tok: " 15)", role: "rejected", sub: "rej→\" 30).\""}
+    ]
+  },
+  {
+    step: 2, budget_k: 7, accepted_k: 7, verify_ms: 3.71,
+    detailLeft: "<strong>Selected Block #2 Diagnostics:</strong><br/>Full 7/7 draft acceptance (+1 target bonus = 8 tokens emitted in 3.71 ms, effective 0.46 ms/tok).",
+    detailRight: "<strong>Markov w1/w2 Edge Rerank @ pos j=4 (<code>\" 13\"</code>):</strong><br/>Second-order transition <code>(\"7\", \"×\", \"13\")</code> boosted modular inverse candidate by +0.19.",
+    tokens: [
+      {tok: " 30).", role: "anchor", sub: "bonus"},
+      {tok: " Since", role: "accepted", sub: "c=.93 +0.05"},
+      {tok: " 7", role: "accepted", sub: "c=.95 +0.07"},
+      {tok: " ×", role: "accepted", sub: "c=.92 +0.13"},
+      {tok: " 13", role: "accepted", sub: "c=.89 M2+0.19"},
+      {tok: " =", role: "accepted", sub: "c=.98 +0.03"},
+      {tok: " 91", role: "accepted", sub: "c=.96 M2+0.16"},
+      {tok: " =", role: "accepted", sub: "c=.91 +0.08"}
+    ]
+  },
+  {
+    step: 3, budget_k: 5, accepted_k: 5, verify_ms: 3.52,
+    detailLeft: "<strong>Selected Block #3 Diagnostics (GPU Cumulative-Survival Cut):</strong><br/>Cumulative survival <code>S_j = &prod;_{m&le;j} c_m</code> dropped from <code>S_5 = 0.72</code> to <code>S_6 = 0.21</code> (<code>c_6=0.29</code>) and <code>S_7 = 0.05</code>, ranking below the binary-searched step budget cutoff; GPU kernel truncated query <code>1+7 &rarr; 1+5</code> without host sync.",
+    detailRight: "<strong>Markov w1/w2 Edge Rerank @ pos j=5 (<code>\" n=13.\"</code>):</strong><br/>DFlash2 prior rank #2 (<code>p=0.41</code>) promoted to #1 (<code>score +0.18</code>) and accepted by Qwen4-35B.",
+    tokens: [
+      {tok: " 3", role: "anchor", sub: "bonus"},
+      {tok: " ×", role: "accepted", sub: "c=.97 +0.04"},
+      {tok: " 30", role: "accepted", sub: "c=.96 +0.09"},
+      {tok: " +", role: "accepted", sub: "c=.98 +0.02"},
+      {tok: " 1,", role: "accepted", sub: "c=.92 +0.07"},
+      {tok: " n=13.", role: "accepted", sub: "c=.86 M2+0.18"},
+      {tok: " Thus", role: "pruned", sub: "S_6=.21 cut"},
+      {tok: " S=", role: "pruned", sub: "S_7=.05 cut"}
+    ]
+  },
+  {
+    step: 4, budget_k: 6, accepted_k: 6, verify_ms: 3.61,
+    detailLeft: "<strong>Selected Block #4 Diagnostics:</strong><br/>Cumulative survival dropped from <code>S_6 = 0.76</code> to <code>S_7 = 0.24</code> (<code>c_7=0.31</code>), pruning pos j=7 outside budget; 6/6 verified tokens accepted (<code>S = 208</code>).",
+    detailRight: "<strong>SM90 Kernel Path:</strong><br/><code>HcUpGateMixSmallMFp8</code> 8-CTA DSMEM active (170.9 &mu;s across 40 MoE HC tails, 1.33&times; speedup).",
+    tokens: [
+      {tok: " Then", role: "anchor", sub: "bonus"},
+      {tok: " S", role: "accepted", sub: "c=.98 +0.03"},
+      {tok: " =", role: "accepted", sub: "c=.99 +0.01"},
+      {tok: " 13^2", role: "accepted", sub: "c=.94 +0.12"},
+      {tok: " +", role: "accepted", sub: "c=.97 +0.02"},
+      {tok: " 3(13)", role: "accepted", sub: "c=.91 M2+0.15"},
+      {tok: " = 208.", role: "accepted", sub: "c=.95 M2+0.21"},
+      {tok: " \\qed", role: "pruned", sub: "S_7=.24 cut"}
+    ]
+  }
+];
+
+let activeIdx = 2;
+function renderSteps() {
+  const root = document.getElementById("stepList");
+  if (activeIdx >= STEPS.length) activeIdx = 0;
+  root.innerHTML = STEPS.map((s, idx) => `
+    <div class="step-row ${idx === activeIdx ? 'active' : ''}" onclick="selectStep(${idx})">
+      <div class="step-meta">
+        <span>Verify Step #${s.step} &middot; Emitted ${1 + s.accepted_k} tokens (k*=${s.budget_k}, accepted=${s.accepted_k})</span>
+        <span>Verify Step: ${s.verify_ms.toFixed(2)} ms</span>
+      </div>
+      <div class="tokens-wrap">
+        ${s.tokens.map(t => `
+          <span class="tok ${t.role}">
+            <span class="t-txt">${t.tok.replace(/</g,'&lt;')}</span>
+            <small>${t.sub}</small>
+          </span>
+        `).join("")}
+      </div>
+    </div>
+  `).join("");
+  const cur = STEPS[activeIdx];
+  document.getElementById("stepDetail").innerHTML = `<div>${cur.detailLeft}</div><div>${cur.detailRight}</div>`;
+}
+function selectStep(i) { activeIdx = i; renderSteps(); }
+
+async function changeDrafter() {
+  const key = document.getElementById("drafterSelect").value;
+  try {
+    const res = await fetch(`/api/traces?drafter=${encodeURIComponent(key)}`);
+    const data = await res.json();
+    const tr = data.trace;
+    STEPS = tr.steps;
+    activeIdx = Math.min(activeIdx, STEPS.length - 1);
+    document.getElementById("kpiTps").textContent = tr.c1_tps;
+    document.getElementById("kpiTpsSub").textContent = tr.c1_sub;
+    document.getElementById("kpiTau").textContent = tr.tau;
+    document.getElementById("kpiTauSub").textContent = tr.tau_sub;
+    document.getElementById("drafterTag").textContent = tr.tag;
+    renderSteps();
+    refreshSim();
+  } catch (e) {}
+}
+
+async function refreshSim() {
+  const b = Number(document.getElementById("rngB").value);
+  const l = Number(document.getElementById("rngL").value);
+  const c = Number(document.getElementById("rngC").value);
+  const dr = document.getElementById("drafterSelect").value;
+  const pr = document.getElementById("presetSelect").value;
+  document.getElementById("lblB").textContent = b;
+  document.getElementById("lblL").textContent = l.toLocaleString();
+  document.getElementById("lblC").textContent = c.toFixed(2);
+  try {
+    const res = await fetch(
+      `/api/simulate_budget?concurrency=${b}&context_len=${l}&conf_threshold=${c}` +
+      `&drafter=${encodeURIComponent(dr)}&preset=${encodeURIComponent(pr)}`
+    );
+    const data = await res.json();
+    if (!data.speculative_enabled) {
+      document.getElementById("simSummary").textContent =
+        `Speculation OFF (k* = 0) · Est: ${data.peak_tok_s.toLocaleString()} tok/s`;
+    } else {
+      document.getElementById("simSummary").textContent =
+        `Surrogate k* = ${data.optimal_k} · Est: ${data.peak_tok_s.toLocaleString()} tok/s`;
+    }
+  } catch (e) {}
+}
+
+async function updatePreset() {
+  const p = document.getElementById("presetSelect").value;
+  if (p === "interactive") { document.getElementById("rngB").value = 1; document.getElementById("rngL").value = 2048; }
+  if (p === "long-context-sla") { document.getElementById("rngB").value = 8; document.getElementById("rngL").value = 16384; }
+  if (p === "rlvr-deterministic") { document.getElementById("rngB").value = 16; document.getElementById("rngL").value = 1024; }
+  if (p === "rlvr-ring-cache") { document.getElementById("rngB").value = 8; document.getElementById("rngL").value = 1024; }
+  if (p === "dp-ep-cluster") { document.getElementById("rngB").value = 32; document.getElementById("rngL").value = 4096; }
+  refreshSim();
+  try {
+    const res = await fetch(`/api/compile_preset?preset=${encodeURIComponent(p)}`);
+    await res.json();
+    if (p === "rlvr-deterministic") {
+      document.getElementById("presetCmdBar").innerHTML =
+        `<span>RLVR Preset (Speculation OFF, <code>BATCH_INVARIANT=1</code>): <strong>8/8 Bitwise Match</strong></span>` +
+        `<span>BS=16 Throughput: <strong>919.2 tok/s</strong> (Ring Cache OFF in invariant run)</span>`;
+    } else {
+      document.getElementById("presetCmdBar").innerHTML =
+        `<span>Separate Ring Eval (<code>INV=0</code>, G=8, 820-tok): <strong>93.7% hit</strong> (6/8 match)</span>` +
+        `<span>Warm Group-8 TTFT: <strong>358.1 &rarr; 155.7 ms (2.30&times;)</strong> &middot; 2.56&ndash;2.72 TB/s (36L slice)</span>`;
+    }
+  } catch (e) {}
+}
+
+async function probeEndpoint() {
+  try {
+    const res = await fetch("/api/live_probe");
+    const data = await res.json();
+    const badge = document.getElementById("modeBadge");
+    if (data.reachable) {
+      badge.innerHTML = "&#9679; Endpoint Online &middot; H100 Benchmarks";
+    } else {
+      badge.innerHTML = "&#9679; Offline Mode &middot; H100 Benchmarks";
+    }
+  } catch (e) {}
+}
+
+const params = new URLSearchParams(window.location.search);
+const IS_PAPER = params.get("paper") === "1";
+if (IS_PAPER) {
+  document.body.classList.add("paper-fig");
+}
+if (params.has("step")) {
+  activeIdx = Math.max(0, Math.min(3, Number(params.get("step"))));
+}
+renderSteps();
+if (params.has("drafter")) {
+  document.getElementById("drafterSelect").value = params.get("drafter");
+  changeDrafter();
+}
+if (params.has("preset")) {
+  document.getElementById("presetSelect").value = params.get("preset");
+  updatePreset().then(() => { if (IS_PAPER) applyPaperTypography(); });
+} else {
+  refreshSim();
+}
+probeEndpoint().then(() => { if (IS_PAPER) applyPaperTypography(); });
+
+function applyPaperTypography() {
+  // Concise print labels so every element renders >= 13px CSS (>= 7.15 pt on A4 @ 0.95\textwidth) with zero overflow
+  document.querySelector("#drafterSelect option[value='dspark_64m']").textContent = "Qwen4-35B · DSpark";
+  document.querySelector("#presetSelect option[value='long-context-sla']").textContent = "14ms Quota";
+  document.getElementById("modeBadge").innerHTML = "&#9679; H100 Data";
+  const kpis = document.querySelectorAll(".kpi");
+  kpis[0].querySelector(".kpi-label").textContent = "Decode (c=1)";
+  kpis[0].querySelector(".kpi-delta").textContent = "1.32 ms · 2.75x AR";
+  kpis[1].querySelector(".kpi-label").textContent = "Accepted Block (τ)";
+  kpis[1].querySelector(".kpi-delta").textContent = "+0.71 vs DF2 · ECE .0059";
+  kpis[2].querySelector(".kpi-label").textContent = "Sparse Logit Cache";
+  kpis[2].querySelector(".kpi-delta").textContent = "970x @K=128 · 32.8KB @K=16";
+  kpis[3].querySelector(".kpi-label").textContent = "16K P99 ITL";
+  kpis[3].querySelector(".kpi-delta").textContent = "-95.8% vs 343 ms (5.3s)";
+  const pTitles = document.querySelectorAll(".panel-title");
+  pTitles[0].textContent = "(A) Illustrative Walkthrough (H100-Calibrated)";
+  pTitles[1].textContent = "(B) 16K Quota & Surrogate (B=8, 16K)";
+  pTitles[2].textContent = "(C) RLVR Drift & Separate Ring Audit";
+  document.getElementById("drafterTag").textContent = "5L · k_max=7";
+  document.getElementById("simSummary").textContent = "k*=5 · 1,532 tok/s";
+  document.querySelector(".legend").innerHTML =
+    `<span><i class="swatch" style="background:#fde68a;border:1px solid #f59e0b"></i>Bonus</span>` +
+    `<span><i class="swatch" style="background:#a7f3d0;border:1px solid #10b981"></i>Accepted (c_j, Markov)</span>` +
+    `<span><i class="swatch" style="background:#fecdd3;border:1px dashed #f43f5e"></i>Pruned (S_j &lt; S_cut)</span>`;
+  document.getElementById("stepDetail").innerHTML =
+    `<div><strong>GPU Survival Cut:</strong> <code>S_5=0.72 &rarr; S_6=0.21 &lt; S_cut</code>; pruned <code>1+7 &rarr; 1+5</code> (0 syncs).</div>` +
+    `<div><strong>Markov w1/w2 @ j=5:</strong> <code>"n=13."</code> promoted #2 &rarr; #1 (+0.18), accepted by 40L target.</div>`;
+  // Paper-mode SVG: 112px inner box / 114 viewBox = 0.9825 scale -> font-size 14.4..14.6 == 7.30..7.40 pt physical on A4
+  const svg = document.getElementById("slaSvg");
+  svg.setAttribute("viewBox", "0 0 375 114");
+  svg.setAttribute("height", "114");
+  svg.innerHTML = `
+    <text x="6" y="16" font-size="14.6" font-weight="700" fill="#0f172a">16K P99 ITL (ms)</text>
+    <line x1="8" y1="91" x2="178" y2="91" stroke="#94a3b8" stroke-width="1.2"/>
+    <rect x="16" y="32" width="38" height="59" rx="3" fill="#fda4af" stroke="#e11d48"/>
+    <text x="35" y="28" font-size="14.4" font-weight="700" text-anchor="middle" fill="#be123c">343</text>
+    <text x="35" y="108" font-size="14.4" font-weight="600" text-anchor="middle" fill="#334155">Unch.</text>
+    <rect x="74" y="72" width="38" height="19" rx="3" fill="#fde68a" stroke="#d97706"/>
+    <text x="93" y="67" font-size="14.4" font-weight="700" text-anchor="middle" fill="#b45309">104</text>
+    <text x="93" y="108" font-size="14.4" font-weight="600" text-anchor="middle" fill="#334155">34ms</text>
+    <rect x="132" y="87" width="38" height="4" rx="2" fill="#6ee7b7" stroke="#047857"/>
+    <text x="151" y="66" font-size="14.6" font-weight="800" text-anchor="middle" fill="#047857">14.4</text>
+    <text x="151" y="82" font-size="14.4" font-weight="700" text-anchor="middle" fill="#047857">-96%</text>
+    <text x="151" y="108" font-size="14.4" font-weight="700" text-anchor="middle" fill="#047857">14ms</text>
+    <line x1="186" y1="8" x2="186" y2="108" stroke="#cbd5e1" stroke-width="1.2"/>
+    <text x="194" y="16" font-size="14.6" font-weight="700" fill="#0f172a">Scaling (c=1&rarr;32)</text>
+    <text x="194" y="33" font-size="14.4" font-weight="700" fill="#047857">DSpk 3,966</text>
+    <text x="370" y="33" font-size="14.4" font-weight="700" text-anchor="end" fill="#b91c1c">DF2 3,402</text>
+    <line x1="196" y1="91" x2="369" y2="91" stroke="#94a3b8" stroke-width="1.2"/>
+    <polyline fill="none" stroke="#dc2626" stroke-width="2.2" stroke-dasharray="4,3" points="208,83 258,58 308,56 358,47"/>
+    <polyline fill="none" stroke="#64748b" stroke-width="1.8" points="208,87 258,76 308,68 358,58"/>
+    <polyline fill="none" stroke="#059669" stroke-width="2.6" points="208,80 258,59 308,51 358,39"/>
+    <circle cx="208" cy="80" r="3" fill="#059669"/><circle cx="258" cy="59" r="3" fill="#059669"/>
+    <circle cx="308" cy="51" r="3" fill="#059669"/><circle cx="358" cy="39" r="3" fill="#059669"/>
+    <text x="368" y="75" font-size="14.4" font-weight="600" text-anchor="end" fill="#475569">AR 2,697</text>
+    <text x="208" y="108" font-size="14.4" text-anchor="middle" fill="#334155">c1</text>
+    <text x="258" y="108" font-size="14.4" text-anchor="middle" fill="#334155">c8</text>
+    <text x="308" y="108" font-size="14.4" text-anchor="middle" fill="#334155">c16</text>
+    <text x="358" y="108" font-size="14.4" text-anchor="middle" fill="#334155">c32</text>
+  `;
+  const tbl = document.querySelector("table.audit-tbl");
+  tbl.parentElement.querySelector(".panel-tag").style.display = "none";
+  tbl.innerHTML = `
+    <thead><tr><th>Mode &amp; Pair</th><th>Match</th><th>|&Delta;LP|</th><th>Split</th><th>State</th></tr></thead>
+    <tbody>
+      <tr><td>Std (<code>INV=0</code>, 1v8)</td><td>1/8</td><td>2.43</td><td>#3</td><td><span class="fail-pill">DRIFT</span></td></tr>
+      <tr><td>Std (<code>INV=0</code>, 1v16)</td><td>0/8</td><td>2.94</td><td>#1</td><td><span class="fail-pill">DRIFT</span></td></tr>
+      <tr><td><strong>Ours (<code>INV=1</code>, 1v8)</strong></td><td><strong>8/8</strong></td><td><strong>0.00</strong></td><td><strong>None</strong></td><td><span class="pass-pill">EXACT</span></td></tr>
+      <tr><td><strong>Ours (<code>INV=1</code>, 1v16)</strong></td><td><strong>8/8</strong></td><td><strong>0.00</strong></td><td><strong>None</strong></td><td><span class="pass-pill">EXACT</span></td></tr>
+    </tbody>`;
+  document.getElementById("presetCmdBar").innerHTML =
+    `Separate Ring (<code>INV=0</code>, G=8): <strong>93.7% hit</strong> (6/8) &middot; <strong>358&rarr;156 ms (2.30&times;)</strong> &middot; 2.7 TB/s (36L slice)`;
+}
+</script>
+</body>
+</html>
