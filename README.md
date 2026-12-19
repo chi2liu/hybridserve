@@ -4,7 +4,7 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**HybridServe** is an open-source speculative inference engine extension, lightweight frozen-backbone drafter distillation pipeline, deterministic RLVR rollout auditor, and interactive browser diagnostic workbench (**HybridServe Studio**) built atop `vLLM` V1 for 40-layer hybrid Mixture-of-Experts (MoE) language models (`Qwen4-35B-A3B` + `Qwen4-35B-A3B-DSpark`).
+**HybridServe** is an open-source speculative inference engine extension, lightweight frozen-backbone drafter distillation pipeline, deterministic RLVR rollout auditor, and interactive browser diagnostic workbench (**HybridServe Studio**) built atop `vLLM` for 40-layer hybrid Mixture-of-Experts (MoE) language models (`Qwen4-35B-A3B` + `Qwen4-35B-A3B-DSpark`).
 
 ---
 
@@ -24,7 +24,7 @@
 │       ├── studio_app.py       # FastAPI server & live OpenAI-compatible proxy routes
 │       ├── telemetry_data.py   # Calibrated Roofline surrogate & walkthrough presets
 │       └── static/index.html   # Interactive HybridServe Studio browser UI
-└── artifacts/                  # vLLM V1 engine patches, distillation & H100 harnesses
+└── artifacts/                  # vLLM engine patches, distillation & H100 harnesses
     ├── README.md               # SM90 H100 build, distillation & serving instructions
     ├── patches/
     │   ├── phase1_vllm_qwen4_dflash2_adaptive.patch
@@ -55,7 +55,7 @@ python -m hybridserve studio --host 127.0.0.1 --port 7860
 ### 2. Speculative Serving & RLVR Determinism Audit
 
 ```bash
-# Inspect resolved vLLM V1 + SM90 flags (or omit --dry-run on an H100 GPU node)
+# Inspect resolved vLLM + SM90 flags (or omit --dry-run on an H100 GPU node)
 python -m hybridserve serve \
   --model /models/Qwen4-35B-A3B-FP8 \
   --drafter /models/Qwen4-35B-A3B-DSpark \

@@ -1,6 +1,6 @@
 # HybridServe CLI & Interactive Studio
 
-**HybridServe** is an Apache-2.0 speculative serving launcher, RLVR batch-invariance auditor, and browser-based telemetry inspector built atop vLLM V1 for 40-layer hybrid Mixture-of-Experts language models (`Qwen4-35B-A3B` + `Qwen4-35B-A3B-DSpark`). Companion engine patches (`phase1` + `phase2`), H100 evaluation harnesses, and `Qwen4-35B-A3B-DSpark` distillation artifacts are bundled in `../artifacts/`.
+**HybridServe** is an Apache-2.0 speculative serving launcher, RLVR batch-invariance auditor, and browser-based telemetry inspector built atop vLLM for 40-layer hybrid Mixture-of-Experts language models (`Qwen4-35B-A3B` + `Qwen4-35B-A3B-DSpark`). Companion engine patches (`phase1` + `phase2`), H100 evaluation harnesses, and `Qwen4-35B-A3B-DSpark` distillation artifacts are bundled in `../artifacts/`.
 
 It supports two explicit operating modes:
 1. **Offline H100 Benchmark & Walkthrough Mode (`--replay` / offline Studio)**: Runs on any CPU laptop without GPUs, allowing users to inspect measured SM90 H100 benchmark artifacts (KPI cards, 16K mixed-load P99 ITL policies, engine-batch `BS=1,8,16` RLVR invariance, and separate `INV=0` 128-token ring-cache speedups), explore drafter-aware Roofline decode surrogates, and step through an illustrative modular-arithmetic block-diffusion walkthrough calibrated to frozen H100 aggregates (`DSpark-64M`, `DFlash2`, `vLLM MTP3`).
@@ -11,7 +11,7 @@ It supports two explicit operating modes:
 ```bash
 pip install -e ".[dev]"
 
-# 1. Inspect resolved vLLM V1 + HybridServe preset flags (dry-run works without GPUs)
+# 1. Inspect resolved vLLM + HybridServe preset flags (dry-run works without GPUs)
 python -m hybridserve serve --preset interactive --port 8000 --dry-run
 
 # 2. Replay archived H100 engine-batch [1,8,16] RLVR audit (or omit --replay for live HTTP concurrency probe)

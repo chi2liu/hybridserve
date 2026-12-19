@@ -1,11 +1,11 @@
 # HybridServe Engine Patches & Drafter Distillation
 
-This directory contains the unified `vLLM` V1 engine patches, standalone `Qwen4-35B-A3B-DSpark` frozen-backbone distillation script, drafter architecture configuration, and SM90 H100 evaluation scripts.
+This directory contains the unified `vLLM` engine patches, standalone `Qwen4-35B-A3B-DSpark` frozen-backbone distillation script, drafter architecture configuration, and SM90 H100 evaluation scripts.
 
 ## Contents
 
 - `patches/phase1_vllm_qwen4_dflash2_adaptive.patch`:
-  Zero-copy `hc_mix` hidden-state tapping at Eagle3 auxiliary layers `(20, 24, 28, 32, 36)`, block-diffusion `DFlash2` proposer, and `DecodePerfCache` runtime estimator on `vLLM` V1 (commit `50e9608da`).
+  Zero-copy `hc_mix` hidden-state tapping at Eagle3 auxiliary layers `(20, 24, 28, 32, 36)`, block-diffusion `DFlash2` proposer, and `DecodePerfCache` runtime estimator on `vLLM` (commit `50e9608da`).
 - `patches/phase2_deepinfer_vllm_qwen4_dspark.patch`:
   Full HybridServe engine & distillation implementation (`TargetSamplingCudaGraph` 3-graph shared pool, `MappedHostMemoryTensor`, sparse Top-`K` `DraftLogitsCache`, `N-2` event ring + `_decoupled_assign_and_scan_kernel`, `FlopsEstimator` Roofline prefill quota, QSA `8192` pre-split + 4-in-1 `qsa_prepare`, SM90 8-CTA `HcUpGateMixSmallMFp8`, `DFlash2DSparkDraftModel` + `DSparkCalibratedConfidenceHead`, `VLLM_BATCH_INVARIANT=1`, `VLLM_ENABLE_128_STATE_RING_CACHE`, and `spec_dp_sync_algorithm`).
 - `scripts/distill_qwen4_dspark.py`:
