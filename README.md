@@ -54,19 +54,19 @@ python -m hybridserve studio --host 127.0.0.1 --port 7860
 ### 2. Speculative Serving & RLVR Determinism Audit
 
 ```bash
-# Inspect resolved vLLM + SM90 flags (or omit --dry-run on an H100 GPU node)
+# Inspect resolved vLLM flags across SM80 (A100), SM90 (H100), or SM120 (RTX PRO 6000 Blackwell)
 python -m hybridserve serve \
   --model /models/Qwen4-35B-A3B-FP8 \
   --drafter /models/Qwen4-35B-A3B-DSpark \
-  --preset interactive --sla-ms 14 --dry-run
+  --preset interactive --arch auto --sla-ms 14 --dry-run
 
 # Audit live HTTP token & logprob invariance against a running vLLM endpoint
 python -m hybridserve audit-rlvr --endpoint http://127.0.0.1:8000/v1
 ```
 
-### 3. Apply `vLLM` SM90 Engine Patches & Distill `DSpark`
+### 3. Multi-Architecture `vLLM` Engine Patch & `DSpark` Distillation
 
-See [`artifacts/README.md`](artifacts/README.md) for step-by-step instructions to apply the unified `vLLM` patches and run frozen-backbone `Qwen4-35B-A3B-DSpark` distillation on NVIDIA H100 GPUs.
+`artifacts/patches/hybridserve_vllm_latest.patch` targets upstream `vLLM` (`main` @ `a6768a2ac6`) and supports **NVIDIA A100 (`SM80`), Ada (`SM89`), H100/H200 (`SM90`), B200 (`SM100`), and RTX PRO 6000 Blackwell (`SM120`)** GPUs with hardware-calibrated FLOPS prefill quotas, architecture-dispatched HyperConnection & GDN kernels, automatic `< SM89` zero-copy BF16 draft LM head fallback, and bitwise-exact `VLLM_BATCH_INVARIANT=1` RLVR rollouts (`0.0` logprob drift across batch sizes). See [`artifacts/README.md`](artifacts/README.md) for build and distillation instructions.
 
 ---
 

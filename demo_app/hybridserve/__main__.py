@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Sequence
 
-from .telemetry_data import H100_BENCHMARK_SUMMARY, PRESET_CONFIGS
+from .telemetry_data import ARCH_PROFILES, H100_BENCHMARK_SUMMARY, PRESET_CONFIGS
 
 DEFAULT_TARGET_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_DRAFTER_MODEL = "Qwen4-35B-A3B-DSpark"
@@ -39,9 +39,17 @@ def build_serve_command(
     port: int = 8000,
     sla_ms: float | None = None,
     topk_cache: int | None = None,
+    arch: str = "auto",
 ) -> tuple[dict[str, str], list[str]]:
+    if arch not in ARCH_PROFILES:
+        raise ValueError(f"Unsupported architecture {arch!r}; expected one of {list(ARCH_PROFILES)}.")
+    arch_cfg = ARCH_PROFILES[arch]
     cfg = PRESET_CONFIGS[preset]
     env = dict(cfg["env"])
+    if arch_cfg["hc_fp8_fusion"] is not None and "VLLM_QWEN4_HC_FP8_FUSION" in env:
+        env["VLLM_QWEN4_HC_FP8_FUSION"] = arch_cfg["hc_fp8_fusion"]
+    if arch_cfg["tflops"] is not None and env.get("VLLM_ENABLE_FLOPS_CHUNKED_PREFILL") == "1":
+        env["VLLM_CHUNKED_PREFILL_TFLOPS"] = arch_cfg["tflops"]
     if sla_ms is not None:
         env["VLLM_CHUNKED_PREFILL_TARGET_MS"] = f"{sla_ms:.1f}"
     if topk_cache is not None:
@@ -53,6 +61,8 @@ def build_serve_command(
         spec = dict(cfg["speculative_config"])
         if drafter_path:
             spec["model"] = drafter_path
+        if not arch_cfg["fp8_draft_head"]:
+            spec.pop("draft_lm_head_quantization", None)
         cmd.extend(["--speculative-config", json.dumps(spec, separators=(",", ":"))])
     return env, cmd
 
@@ -103,10 +113,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         port=args.port,
         sla_ms=args.sla_ms,
         topk_cache=args.topk_cache,
+        arch=args.arch,
     )
     env_prefix = " \\\n  ".join(f"{k}={shlex.quote(v)}" for k, v in env_vars.items())
     cmd_str = " ".join(shlex.quote(part) for part in cmd)
-    print(f"[HybridServe] Preset: {args.preset} — {PRESET_CONFIGS[args.preset]['description']}")
+    print(
+        f"[HybridServe] Preset: {args.preset} ({args.arch}) — {PRESET_CONFIGS[args.preset]['description']}"
+    )
     print(f"  {env_prefix} \\\n  {cmd_str}")
     if args.dry_run:
         return 0
@@ -375,6 +388,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--model", default=DEFAULT_TARGET_MODEL, help="Target hybrid MoE model path or HF repo")
     p_serve.add_argument("--drafter", default=DEFAULT_DRAFTER_MODEL, help="DSpark/DFlash2 speculator checkpoint path")
     p_serve.add_argument("--preset", choices=sorted(PRESET_CONFIGS), default="interactive")
+    p_serve.add_argument(
+        "--arch",
+        choices=list(ARCH_PROFILES),
+        default="auto",
+        help="Target NVIDIA GPU architecture profile (auto, sm80, sm89, sm90, sm100, sm120)",
+    )
     p_serve.add_argument("--port", type=int, default=8000)
     p_serve.add_argument("--sla-ms", type=float, default=None, help="Target ITL SLA quota in milliseconds")
     p_serve.add_argument("--topk-cache", type=int, default=None, help="Sparse draft logit cache top-k")

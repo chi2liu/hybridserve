@@ -11,8 +11,8 @@ It supports two explicit operating modes:
 ```bash
 pip install -e ".[dev]"
 
-# 1. Inspect resolved vLLM + HybridServe preset flags (dry-run works without GPUs)
-python -m hybridserve serve --preset interactive --port 8000 --dry-run
+# 1. Inspect resolved vLLM + HybridServe preset flags (--arch auto|sm80|sm89|sm90|sm100|sm120)
+python -m hybridserve serve --preset interactive --arch auto --port 8000 --dry-run
 
 # 2. Replay archived H100 engine-batch [1,8,16] RLVR audit (or omit --replay for live HTTP concurrency probe)
 python -m hybridserve audit-rlvr --replay

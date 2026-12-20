@@ -1,6 +1,45 @@
-"""Verified H100 telemetry presets and captured trace fixtures for HybridServe Studio & CLI."""
+"""Verified multi-architecture telemetry presets and captured trace fixtures for HybridServe Studio & CLI."""
 
 from __future__ import annotations
+
+ARCH_PROFILES = {
+    "auto": {
+        "label": "Auto-detect GPU SM capability at runtime",
+        "tflops": None,
+        "hc_fp8_fusion": None,
+        "fp8_draft_head": True,
+    },
+    "sm80": {
+        "label": "NVIDIA A100 / Ampere (SM80, BF16 + zero-copy shared target LM head)",
+        "tflops": "250.0",
+        "hc_fp8_fusion": "0",
+        "fp8_draft_head": False,
+    },
+    "sm89": {
+        "label": "NVIDIA L40S / RTX 4090 Ada (SM89, FP8 + 68KB smem HC-FP8)",
+        "tflops": "295.0",
+        "hc_fp8_fusion": "1",
+        "fp8_draft_head": True,
+    },
+    "sm90": {
+        "label": "NVIDIA H100 / H200 Hopper (SM90, FP8 + TMA HC-FP8)",
+        "tflops": "670.0",
+        "hc_fp8_fusion": "1",
+        "fp8_draft_head": True,
+    },
+    "sm100": {
+        "label": "NVIDIA B200 / GB200 Blackwell (SM100, FP8 + CuTe/Triton HC-FP8)",
+        "tflops": "1500.0",
+        "hc_fp8_fusion": "1",
+        "fp8_draft_head": True,
+    },
+    "sm120": {
+        "label": "NVIDIA RTX PRO 6000 Blackwell (SM120, W8A8 CUTLASS FP8 + 68KB smem HC-FP8)",
+        "tflops": "680.0",
+        "hc_fp8_fusion": "1",
+        "fp8_draft_head": True,
+    },
+}
 
 PRESET_CONFIGS = {
     "interactive": {

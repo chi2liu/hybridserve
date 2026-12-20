@@ -1636,10 +1636,10 @@ index 0000000000..0c039efde9
 +    main()
 diff --git a/tests/models/qwen4_exp/test_qwen4_deepinfer_adaptive.py b/tests/models/qwen4_exp/test_qwen4_deepinfer_adaptive.py
 new file mode 100644
-index 0000000000..4bf3bec14d
+index 0000000000..98b0e41637
 --- /dev/null
 +++ b/tests/models/qwen4_exp/test_qwen4_deepinfer_adaptive.py
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,357 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Tests for DeepInfer x Qwen4Exp DFlash2 + AdaptiveVerification integration."""
@@ -1750,6 +1750,10 @@ index 0000000000..4bf3bec14d
 +@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 +@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 +def test_pillar2_qsa_varlen_decode_kernel_parity(dtype: torch.dtype) -> None:
++    from vllm.platforms import current_platform
++
++    if dtype == torch.float8_e4m3fn and not current_platform.has_device_capability(89):
++        pytest.skip("QSA FP8 e4m3 indexer requires SM89+ (Triton fp8e4nv)")
 +    torch.manual_seed(42)
 +    device = torch.device("cuda")
 +    num_heads = 16
@@ -1778,8 +1782,15 @@ index 0000000000..4bf3bec14d
 +        q = q_fp32.to(dtype)
 +        k_cache = k_fp32.to(dtype)
 +
-+    page_table = torch.randint(
-+        0, total_blocks, (num_reqs, num_pages_per_req), dtype=torch.int32, device=device
++    # Each request maps logical pages to distinct physical blocks (matching BlockPool).
++    page_table = torch.stack(
++        [
++            torch.randperm(total_blocks, device=device)[:num_pages_per_req].to(
++                torch.int32
++            )
++            for _ in range(num_reqs)
++        ],
++        dim=0,
 +    )
 +    qsl_list = [0]
 +    for ql in req_qlens:
@@ -2914,10 +2925,10 @@ index 0000000000..8c69f0c5c9
 +        assert torch.equal(samp_sparse[r, :valid], samp_dense[r, :valid])
 diff --git a/tests/phase2/test_p1_sched_qsa.py b/tests/phase2/test_p1_sched_qsa.py
 new file mode 100644
-index 0000000000..1b860758c6
+index 0000000000..0682364c9e
 --- /dev/null
 +++ b/tests/phase2/test_p1_sched_qsa.py
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,619 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Milestone P1 GPU & scheduler tests:
@@ -3323,11 +3334,11 @@ index 0000000000..1b860758c6
 +    token_topk = 2048
 +    block_topk = token_topk // compress_ratio
 +
-+    # Positive mean avoids exact 0.0 ReLU score ties in persistent_topk.
-+    idx_q = torch.randn((num_rows, 4, 128), dtype=torch.bfloat16, device=device) + 0.25
++    # Positive mean (+0.6 -> E[dot]=46.1 >> std=15.6) avoids exact 0.0 ReLU ties at vis~512.
++    idx_q = torch.randn((num_rows, 4, 128), dtype=torch.bfloat16, device=device) + 0.6
 +    idx_k_cache = (
 +        torch.randn((num_pages, page_size, 1, 128), dtype=torch.bfloat16, device=device)
-+        + 0.25
++        + 0.6
 +    )
 +    idx_page_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(
 +        1, num_pages
@@ -3368,10 +3379,26 @@ index 0000000000..1b860758c6
 +        compress_ratio=compress_ratio,
 +        block_indices=blocks_unchunked,
 +    )
-+    torch.testing.assert_close(
-+        torch.sort(blocks_chunked, dim=-1).values,
-+        torch.sort(blocks_unchunked, dim=-1).values,
++    sorted_chunked = torch.sort(blocks_chunked, dim=-1).values
++    sorted_unchunked = torch.sort(blocks_unchunked, dim=-1).values
++    diff_rows = (
++        (sorted_chunked != sorted_unchunked).any(dim=-1).nonzero(as_tuple=True)[0]
 +    )
++    # Unstable multi-CTA persistent_topk (VLLM_BATCH_INVARIANT=0) may break exact
++    # FP32 BF16-dot ties at the K-th threshold in either CTA arrival order.
++    k_flat = idx_k_cache.view(-1, 128).float()
++    for r in diff_rows.tolist():
++        vis = int(visible_blocks[r].item())
++        row_scores = torch.relu(k_flat[:vis] @ idx_q[r].float().T).sum(dim=-1)
++        only_c = sorted(set(blocks_chunked[r].tolist()) - set(blocks_unchunked[r].tolist()))
++        only_u = sorted(set(blocks_unchunked[r].tolist()) - set(blocks_chunked[r].tolist()))
++        assert len(only_c) == len(only_u)
++        torch.testing.assert_close(
++            torch.sort(row_scores[only_c]).values,
++            torch.sort(row_scores[only_u]).values,
++            rtol=1e-4,
++            atol=1e-3,
++        )
 +
 +    # Sparse paged attention chunked (8192 + 1024) vs unchunked
 +    main_q = torch.randn((num_rows, 16, 256), dtype=torch.bfloat16, device=device)
@@ -3408,7 +3435,60 @@ index 0000000000..1b860758c6
 +        compress_ratio=compress_ratio,
 +        use_prefill_config=True,
 +    )
-+    torch.testing.assert_close(out_chunked, out_unchunked)
++    # First 8192 rows use identical prefill config (num_splits=1) across all arches.
++    assert torch.equal(out_chunked[:8192], out_unchunked[:8192])
++    # Tail 1024 rows may pick split-K > 1 on SM80/SM120 when VLLM_BATCH_INVARIANT=0 (~1e-4 BF16 ULP).
++    torch.testing.assert_close(
++        out_chunked[8192:], out_unchunked[8192:], rtol=1.6e-2, atol=1e-3
++    )
++    # Under VLLM_BATCH_INVARIANT=1, both block selection AND attention across all 9216 rows
++    # must match bit-for-bit (including tie-breaking) on every GPU architecture!
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
++    blocks_bi_c = torch.empty_like(blocks_chunked)
++    blocks_bi_u = torch.empty_like(blocks_chunked)
++    monkeypatch.setattr(envs, "VLLM_QSA_MAX_PREFILL_CHUNK", 8192)
++    qsa_select_paged_prefill(
++        idx_q, idx_k_cache, idx_page_table, qsl, visible_blocks,
++        max_query_len=num_rows, max_seq_len=num_rows,
++        token_topk=token_topk, compress_ratio=compress_ratio,
++        block_indices=blocks_bi_c,
++    )
++    monkeypatch.setattr(envs, "VLLM_QSA_MAX_PREFILL_CHUNK", 0)
++    qsa_select_paged_prefill(
++        idx_q, idx_k_cache, idx_page_table, qsl, visible_blocks,
++        max_query_len=num_rows, max_seq_len=num_rows,
++        token_topk=token_topk, compress_ratio=compress_ratio,
++        block_indices=blocks_bi_u,
++    )
++    assert torch.equal(blocks_bi_c, blocks_bi_u)
++    monkeypatch.setattr(envs, "VLLM_QSA_MAX_PREFILL_CHUNK", 8192)
++    out_bi_chunked = qsa_sparse_paged_attention(
++        main_q,
++        main_k_cache,
++        main_v_cache,
++        blocks_chunked,
++        idx_page_table,
++        token_to_req,
++        output_gate=main_gate,
++        positions=positions,
++        compress_ratio=compress_ratio,
++        use_prefill_config=True,
++    )
++    monkeypatch.setattr(envs, "VLLM_QSA_MAX_PREFILL_CHUNK", 0)
++    out_bi_unchunked = qsa_sparse_paged_attention(
++        main_q,
++        main_k_cache,
++        main_v_cache,
++        blocks_chunked,
++        idx_page_table,
++        token_to_req,
++        output_gate=main_gate,
++        positions=positions,
++        compress_ratio=compress_ratio,
++        use_prefill_config=True,
++    )
++    assert torch.equal(out_bi_chunked, out_bi_unchunked)
++    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
 +
 +    # 2. Verify H100 132-SM split-K decode config matches H20 fallback numerically.
 +    import vllm.models.qwen4_exp.nvidia.ops.qsa as qsa_mod
@@ -3448,12 +3528,32 @@ index 0000000000..1b860758c6
 +            use_prefill_config=False,
 +        )
 +        torch.testing.assert_close(out_h100, out_h20, rtol=1e-2, atol=1e-2)
++
++
++def test_effective_tflops_multiarch_calibration():
++    from vllm.v1.core.sched.flops_estimator import _effective_tflops_for_arch
++
++    # SM80 A100 (108 SMs): W8A16 Marlin / BF16 -> 140 TFLOPS
++    assert _effective_tflops_for_arch(8, 0, 108, True) == 140.0
++    assert _effective_tflops_for_arch(8, 0, 108, False) == 140.0
++    # SM89 Ada (RTX 6000 Ada / L40S, 142 SMs)
++    assert _effective_tflops_for_arch(8, 9, 142, True) == 220.0
++    assert _effective_tflops_for_arch(8, 9, 142, False) == 150.0
++    # SM90 Hopper (132-SM H100 vs 78-SM H20)
++    assert _effective_tflops_for_arch(9, 0, 132, True) == 340.0
++    assert _effective_tflops_for_arch(9, 0, 78, True) == 130.0
++    # SM100 Datacenter Blackwell (B200)
++    assert _effective_tflops_for_arch(10, 0, 148, True) == 640.0
++    # SM120 Workstation Blackwell (RTX PRO 6000 188-SM vs SM121 GB10 48-SM)
++    assert _effective_tflops_for_arch(12, 0, 188, True) == 280.0
++    assert _effective_tflops_for_arch(12, 0, 188, False) == 190.0
++    assert _effective_tflops_for_arch(12, 1, 48, True) == 85.0
 diff --git a/tests/phase2/test_p2_hc_dspark.py b/tests/phase2/test_p2_hc_dspark.py
 new file mode 100644
-index 0000000000..3cd07d0fd1
+index 0000000000..d2d0e23bd2
 --- /dev/null
 +++ b/tests/phase2/test_p2_hc_dspark.py
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,617 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Milestone P2 GPU unit tests on H100 (SM90):
 +1. Qwen4Exp HyperConnection tail direct-FP8 fusion across all 3 SM90 dispatch
@@ -3540,7 +3640,21 @@ index 0000000000..3cd07d0fd1
 +    return low, xn, w_up
 +
 +
-+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
++def _supports_8cta_dsmem_cluster() -> bool:
++    if not torch.cuda.is_available():
++        return False
++    from vllm.platforms import current_platform
++
++    return (
++        current_platform.is_device_capability(90)
++        or current_platform.is_device_capability_family(100)
++    )
++
++
++@pytest.mark.skipif(
++    not _supports_8cta_dsmem_cluster(),
++    reason="8-CTA DSMEM cluster requires SM90 or SM100",
++)
 +@pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 24, 32])
 +@pytest.mark.parametrize("use_ue8m0", [False, True])
 +@pytest.mark.parametrize("column_major_scales", [False, True])
@@ -3616,7 +3730,7 @@ index 0000000000..3cd07d0fd1
 +
 +
 +@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-+@pytest.mark.parametrize("m", [192, 256, 320])
++@pytest.mark.parametrize("m", [8, 40, 192, 256, 320])
 +@pytest.mark.parametrize("use_ue8m0", [False, True])
 +@pytest.mark.parametrize("column_major_scales", [False, True])
 +def test_triton_hc_up_gate_mix_fp8_bit_exact(
@@ -3649,18 +3763,21 @@ index 0000000000..3cd07d0fd1
 +
 +
 +@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-+def test_hc_fp8_cudagraph_capture_and_replay():
-+    m = 8
++@pytest.mark.parametrize("m", [8, 64])
++def test_hc_fp8_cudagraph_capture_and_replay(m: int):
 +    low, xn, w_up = _make_hc_lowrank_inputs(m)
-+    # Warmup compile before graph capture
-+    _ = hc_up_gate_mix_small_m_fp8(
-+        low, xn, w_up, use_ue8m0=True, column_major_scales=True
++    fn = (
++        hc_up_gate_mix_small_m_fp8
++        if (m <= 32 and _supports_8cta_dsmem_cluster())
++        else hc_up_gate_mix_triton_fp8
 +    )
++    # Warmup compile before graph capture
++    _ = fn(low, xn, w_up, use_ue8m0=True, column_major_scales=True)
 +    torch.cuda.synchronize()
 +
 +    g = torch.cuda.CUDAGraph()
 +    with torch.cuda.graph(g):
-+        cap_bf16, cap_fp8, cap_scale = hc_up_gate_mix_small_m_fp8(
++        cap_bf16, cap_fp8, cap_scale = fn(
 +            low, xn, w_up, use_ue8m0=True, column_major_scales=True
 +        )
 +
@@ -3670,7 +3787,7 @@ index 0000000000..3cd07d0fd1
 +    g.replay()
 +    torch.cuda.synchronize()
 +
-+    eager_bf16, eager_fp8, eager_scale = hc_up_gate_mix_small_m_fp8(
++    eager_bf16, eager_fp8, eager_scale = fn(
 +        new_low, new_xn, w_up, use_ue8m0=True, column_major_scales=True
 +    )
 +    assert torch.equal(cap_bf16, eager_bf16)
@@ -4056,10 +4173,10 @@ index 0000000000..3cd07d0fd1
 +        assert torch.equal(conf_probs_a[:num_reqs, 0], conf_probs_b[:num_reqs, 0])
 diff --git a/tests/phase2/test_p3_rlvr_cluster.py b/tests/phase2/test_p3_rlvr_cluster.py
 new file mode 100644
-index 0000000000..29af60c96a
+index 0000000000..cf1d83f8ad
 --- /dev/null
 +++ b/tests/phase2/test_p3_rlvr_cluster.py
-@@ -0,0 +1,648 @@
+@@ -0,0 +1,655 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Milestone P3 GPU unit tests on H100 (SM90):
 +1. P3.1: VLLM_BATCH_INVARIANT=1 deterministic execution across Qwen4Exp
@@ -4217,9 +4334,16 @@ index 0000000000..29af60c96a
 +        generator=g,
 +    )
 +    if cache_dtype == torch.float8_e4m3fn:
++        from vllm.platforms import current_platform
++
 +        q_all = q_bf16.to(torch.float8_e4m3fn)
 +        k_cache = k_bf16.to(torch.float8_e4m3fn)
 +        v_cache = v_bf16.to(torch.float8_e4m3fn)
++        if not current_platform.has_device_capability(89):
++            # Below SM89 (e.g. SM80 A100), QSA FP8 KV cache uses uint8 storage
++            # decoded via inline PTX _maybe_dequant.
++            k_cache = k_cache.view(torch.uint8)
++            v_cache = v_cache.view(torch.uint8)
 +        k_scale, v_scale = 0.5, 0.75
 +    else:
 +        q_all = q_bf16
@@ -5932,7 +6056,7 @@ index bba30178bc..03706dbbe3 100644
  class _QSAIndexerCache(nn.Module, AttentionLayerBase):
      supports_dcp = False
 diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
-index 3a975267df..bd4cf5d1ed 100644
+index 3a975267df..8f0ea35a58 100644
 --- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
 +++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
 @@ -49,11 +49,13 @@ from .ops.hc import (
@@ -6006,7 +6130,7 @@ index 3a975267df..bd4cf5d1ed 100644
                  return hc_up_gate_mix_triton(lowrank, xn, w_up)
  
          if not lora and sm80:
-@@ -324,6 +333,206 @@ class GatedResidual(nn.Module):
+@@ -324,6 +333,236 @@ class GatedResidual(nn.Module):
  
          return hidden_states, block_input, injection
  
@@ -6103,14 +6227,27 @@ index 3a975267df..bd4cf5d1ed 100644
 +                column_major_scales=column_major_scales,
 +            )
 +
++        sm120_or_89 = (
++            current_platform.is_device_capability_family(120)
++            or current_platform.is_device_capability(89)
++        )
 +        if (
 +            not lora
-+            and current_platform.is_device_capability(90)
 +            and self._use_hc_up_gate_mix_triton
 +            and group_size == 128
 +            and self.hidden_size % 128 == 0
-+            and self.hc_lowrank % 64 == 0
-+            and num_tokens >= 192
++            and (
++                (
++                    current_platform.is_device_capability(90)
++                    and self.hc_lowrank % 64 == 0
++                    and num_tokens >= 192
++                )
++                or (
++                    sm120_or_89
++                    and self.hc_lowrank % 32 == 0
++                    and num_tokens > 32
++                )
++            )
 +        ):
 +            return hc_up_gate_mix_triton_fp8(
 +                lowrank,
@@ -6122,7 +6259,24 @@ index 3a975267df..bd4cf5d1ed 100644
 +                fp8_dtype=fp8_dtype,
 +            )
 +
-+        if self.hidden_size % group_size == 0:
++        if not lora and sm120_or_89 and self._use_hc_up_gate_mix_small_m and num_tokens <= 32:
++            from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++                per_token_group_quant_fp8,
++            )
++            from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
++
++            out_bf16 = hc_up_gate_mix_small_m(lowrank, xn, w_up)
++            out_fp8, out_scale = per_token_group_quant_fp8(
++                out_bf16,
++                group_size,
++                eps=1e-10,
++                column_major_scales=column_major_scales,
++                dtype=fp8_dtype,
++                use_ue8m0=use_ue8m0,
++            )
++            return out_bf16, out_fp8, out_scale
++
++        if current_platform.has_device_capability(89) and self.hidden_size % group_size == 0:
 +            gate = self.input_mix_weight_up(lowrank)
 +            return hc_gate_mix_fp8(
 +                xn,
@@ -6828,10 +6982,10 @@ index f02b96b8f3..6e4f23635e 100644
 +
 +hc_up_gate_mix_small_m_fp8 = HcUpGateMixSmallMFp8Kernel()
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/hc.py b/vllm/models/qwen4_exp/nvidia/ops/hc.py
-index 48ecb669d7..ee438594ae 100644
+index 48ecb669d7..64030328eb 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
-@@ -201,6 +201,115 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
+@@ -201,6 +201,130 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
      return out
  
  
@@ -6908,6 +7062,21 @@ index 48ecb669d7..ee438594ae 100644
 +    assert HC_DIM % group_size == 0
 +    if fp8_dtype is None:
 +        fp8_dtype = current_platform.fp8_dtype()
++    if not current_platform.has_device_capability(89):
++        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++            per_token_group_quant_fp8,
++        )
++
++        out_bf16 = hc_gate_mix(x, gate, hc_count)
++        out_fp8, out_scale = per_token_group_quant_fp8(
++            out_bf16,
++            group_size=group_size,
++            eps=1e-10,
++            dtype=fp8_dtype,
++            column_major_scales=column_major_scales,
++            use_ue8m0=use_ue8m0,
++        )
++        return out_bf16, out_fp8, out_scale
 +    fp8_max = float(torch.finfo(fp8_dtype).max)
 +    num_groups = HC_DIM // group_size
 +    out_bf16 = x.new_empty(N, HC_DIM)
@@ -6947,7 +7116,7 @@ index 48ecb669d7..ee438594ae 100644
  # (hidden_size, rank) the SM100 tcgen05 HC kernels are instantiated for (HC=4)
  # -> first M for hc_down_silu_sm100. Benchmarked on the full PDL chain (not
  # isolated kernels), so the crossover includes the early-trigger overlap.
-@@ -382,8 +491,11 @@ def _hc_up_gate_mix_triton_kernel(
+@@ -382,8 +506,11 @@ def _hc_up_gate_mix_triton_kernel(
      BLOCK_M: tl.constexpr,
      BLOCK_N: tl.constexpr,
      BLOCK_K: tl.constexpr,
@@ -6959,7 +7128,7 @@ index 48ecb669d7..ee438594ae 100644
      GROUP_M: tl.constexpr = 8
      tile = tl.program_id(0)
      num_m = tl.cdiv(num_tokens, BLOCK_M)
-@@ -433,6 +545,8 @@ def _hc_up_gate_mix_triton_kernel(
+@@ -433,6 +560,8 @@ def _hc_up_gate_mix_triton_kernel(
      x1, x3 = tl.split(x_odd)
      mixed = tl.fma(g3, x3, tl.fma(g2, x2, tl.fma(g1, x1, g0 * x0))) / HC
      out_cols = tile_h * (BLOCK_N // HC) + tl.arange(0, BLOCK_N // HC)
@@ -6968,7 +7137,7 @@ index 48ecb669d7..ee438594ae 100644
      tl.store(
          output + rows[:, None] * HIDDEN + out_cols[None, :],
          mixed,
-@@ -517,12 +631,182 @@ def hc_up_gate_mix_triton(
+@@ -517,12 +646,207 @@ def hc_up_gate_mix_triton(
          block_m,
          block_n,
          block_k,
@@ -7101,9 +7270,24 @@ index 48ecb669d7..ee438594ae 100644
 +    hidden = xn.shape[1] // 4
 +    rank = lowrank.shape[1]
 +    num_tokens = xn.shape[0]
-+    assert group_size == 128 and hidden % 128 == 0 and rank % 64 == 0
++    assert group_size == 128 and hidden % 128 == 0 and rank % 32 == 0
 +    if fp8_dtype is None:
 +        fp8_dtype = current_platform.fp8_dtype()
++    if not current_platform.has_device_capability(89):
++        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++            per_token_group_quant_fp8,
++        )
++
++        out_bf16 = hc_up_gate_mix_triton(lowrank, xn, w_up)
++        out_fp8, out_scale = per_token_group_quant_fp8(
++            out_bf16,
++            group_size=group_size,
++            eps=1e-10,
++            dtype=fp8_dtype,
++            column_major_scales=column_major_scales,
++            use_ue8m0=use_ue8m0,
++        )
++        return out_bf16, out_fp8, out_scale
 +    fp8_max = float(torch.finfo(fp8_dtype).max)
 +    num_groups = hidden // group_size
 +    out_bf16 = xn.new_empty(num_tokens, hidden)
@@ -7117,7 +7301,17 @@ index 48ecb669d7..ee438594ae 100644
 +            (num_tokens, num_groups), dtype=torch.float32, device=xn.device
 +        )
 +    if num_tokens > 0:
-+        block_m, block_n, block_k = 32, 512, 64
++        # SM90/SM100 have 228 KB smem/SM -> (block_k=64, num_stages=3 = 204 KB).
++        # SM89 (Ada) and SM120 (RTX PRO 6000 Blackwell) have 99 KB smem/block ->
++        # (block_k=32, num_stages=2 = 68 KB) fits cleanly without spilling.
++        high_smem = (
++            current_platform.is_device_capability(90)
++            or current_platform.is_device_capability_family(100)
++        )
++        if high_smem and rank % 64 == 0:
++            block_m, block_n, block_k, num_stages = 32, 512, 64, 3
++        else:
++            block_m, block_n, block_k, num_stages = 32, 512, 32, 2
 +        grid = (triton.cdiv(num_tokens, block_m) * (xn.shape[1] // block_n),)
 +        _hc_up_gate_mix_triton_fp8_kernel[grid](
 +            lowrank,
@@ -7143,7 +7337,7 @@ index 48ecb669d7..ee438594ae 100644
 +            block_k,
 +            launch_pdl=current_platform.is_arch_support_pdl(),
 +            num_warps=8,
-+            num_stages=3,
++            num_stages=num_stages,
 +        )
 +    return out_bf16, out_fp8, out_scale
 +
@@ -7151,7 +7345,7 @@ index 48ecb669d7..ee438594ae 100644
  @triton.jit
  def _hc_combine_kernel(
      block_ptr,
-@@ -777,5 +1061,7 @@ __all__ = [
+@@ -777,5 +1101,7 @@ __all__ = [
      "hc_down_silu_sm100",
      "hc_down_silu_sm100_supported",
      "hc_gate_mix",
@@ -7270,7 +7464,7 @@ index c5c958d179..a452ff2dec 100644
          q,
          k_cache,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 0b98b22cbb..3459801d03 100644
+index 0b98b22cbb..fee917b9b0 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 @@ -114,6 +114,118 @@ def _qsa_mqa_paged_uniform_kernel(
@@ -7428,7 +7622,33 @@ index 0b98b22cbb..3459801d03 100644
      return profiles
  
  
-@@ -589,7 +730,8 @@ def _topk(
+@@ -583,13 +724,33 @@ def _topk(
+     topk_backend: str,
+     prefill: bool,
+ ) -> None:
+-    # gvr_2 where it can run, else the cooperative/persistent chain.
++    # Strict batch-invariant & tie-deterministic path (sync-free & CUDAGraph-safe).
+     block_topk = token_topk // compress_ratio
++    if envs.VLLM_BATCH_INVARIANT:
++        k_cols = min(block_topk, logits.shape[1])
++        if k_cols < block_topk:
++            block_indices.fill_(-1)
++        if k_cols > 0:
++            col_idx = torch.arange(
++                logits.shape[1], device=logits.device, dtype=torch.int32
++            ).unsqueeze(0)
++            vis_col = visible_blocks.unsqueeze(1)
++            masked = torch.where(col_idx < vis_col, logits, float("-inf"))
++            det_idx = torch.argsort(
++                masked, dim=-1, descending=True, stable=True
++            )[:, :k_cols].to(torch.int32)
++            block_indices[:, :k_cols].copy_(
++                torch.where(col_idx[:, :k_cols] < vis_col, det_idx, -1)
++            )
++        return
++
++    # gvr_2 where it can run, else the cooperative/persistent chain.
+     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
          _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
          return
      cooperative_supported = (
@@ -7438,7 +7658,7 @@ index 0b98b22cbb..3459801d03 100644
          and logits.stride(0) % 4 == 0
          and current_platform.has_device_capability(90)
          and not current_platform.is_device_capability_family(110)
-@@ -694,6 +836,69 @@ def qsa_select_paged_decode(
+@@ -694,6 +855,69 @@ def qsa_select_paged_decode(
      )
  
  
@@ -7508,7 +7728,7 @@ index 0b98b22cbb..3459801d03 100644
  def qsa_select_paged_prefill(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -737,8 +942,18 @@ def qsa_select_paged_prefill(
+@@ -737,8 +961,18 @@ def qsa_select_paged_prefill(
      # always allocate the worst case to avoid memory fragmentation.
      max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
      rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
@@ -7692,7 +7912,7 @@ index be7479559c..cb6673ff3a 100644
          # Prefill requests follow the leading decode rows in the reordered batch.
          if num_decode_tokens < num_tokens:
 diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
-index 7ab4bbc08d..44c556b532 100644
+index 7ab4bbc08d..e97456ed95 100644
 --- a/vllm/platforms/interface.py
 +++ b/vllm/platforms/interface.py
 @@ -1195,10 +1195,23 @@ class Platform:
@@ -7722,7 +7942,7 @@ index 7ab4bbc08d..44c556b532 100644
              kernel_block_alignment_size = lcm(
                  kernel_block_alignment_size, checkpoint_alignment
              )
-@@ -1235,7 +1248,28 @@ class Platform:
+@@ -1235,7 +1248,56 @@ class Platform:
              )
  
          if cache_config.enable_prefix_caching:
@@ -7740,14 +7960,42 @@ index 7ab4bbc08d..44c556b532 100644
 +                    and cache_config.block_size > grain
 +                    and cache_config.block_size % grain == 0
 +                ):
-+                    cache_config.prefix_match_unit = grain
-+                    cache_config.enable_mamba_shared_prefix_checkpoint = True
-+                    logger.info(
-+                        "Enabling %d-token hybrid state ring checkpointing "
-+                        "(block_size=%d, enable_mamba_shared_prefix_checkpoint=True).",
-+                        grain,
-+                        cache_config.block_size,
++                    def _cfg_has_sliding_window(hf_cfg: object | None) -> bool:
++                        if hf_cfg is None:
++                            return False
++                        ltypes = getattr(hf_cfg, "layer_types", None) or []
++                        if any("sliding" in str(lt) for lt in ltypes):
++                            return True
++                        sw = getattr(hf_cfg, "sliding_window", None)
++                        use_sw = getattr(hf_cfg, "use_sliding_window", True)
++                        return bool(sw is not None and sw > 0 and use_sw)
++
++                    spec_cfg = vllm_config.speculative_config
++                    draft_hf = (
++                        spec_cfg.draft_model_config.hf_text_config
++                        if spec_cfg is not None
++                        and spec_cfg.draft_model_config is not None
++                        else None
 +                    )
++                    has_sw = _cfg_has_sliding_window(
++                        model_config.hf_text_config
++                    ) or _cfg_has_sliding_window(draft_hf)
++                    cache_config.enable_mamba_shared_prefix_checkpoint = True
++                    if not has_sw:
++                        cache_config.prefix_match_unit = grain
++                        logger.info(
++                            "Enabling %d-token hybrid state ring checkpointing "
++                            "(block_size=%d, enable_mamba_shared_prefix_checkpoint=True).",
++                            grain,
++                            cache_config.block_size,
++                        )
++                    else:
++                        logger.info(
++                            "Enabling hybrid state ring checkpointing "
++                            "(block_size=%d) with block-aligned prefix lookup "
++                            "due to sliding-window KV cache group.",
++                            cache_config.block_size,
++                        )
  
          if packed_block_size is not None:
              return
@@ -8880,10 +9128,10 @@ index 0000000000..a98f0c4d33
 +        return 0, None
 diff --git a/vllm/v1/core/sched/flops_estimator.py b/vllm/v1/core/sched/flops_estimator.py
 new file mode 100644
-index 0000000000..ed17af9de7
+index 0000000000..b3913942c3
 --- /dev/null
 +++ b/vllm/v1/core/sched/flops_estimator.py
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,539 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Analytical FLOPs estimator and constant-millisecond dynamic chunked prefill quota.
@@ -8953,18 +9201,45 @@ index 0000000000..ed17af9de7
 +        import torch
 +
 +        if torch.cuda.is_available():
-+            props = torch.cuda.get_device_properties(0)
++            dev_idx = torch.cuda.current_device()
++            props = torch.cuda.get_device_properties(dev_idx)
 +            sm_count = int(getattr(props, "multi_processor_count", 0))
 +            major = int(getattr(props, "major", 0))
-+            if major >= 10:
-+                return 640.0 if is_fp8 else 420.0
-+            if major == 9:
-+                if sm_count >= 114:
-+                    return 340.0 if is_fp8 else 240.0
-+                return 130.0 if is_fp8 else 95.0
++            minor = int(getattr(props, "minor", 0))
++            return _effective_tflops_for_arch(major, minor, sm_count, is_fp8)
 +    except Exception:
 +        pass
 +    return 320.0 if is_fp8 else 220.0
++
++
++def _effective_tflops_for_arch(
++    major: int, minor: int, sm_count: int, is_fp8: bool
++) -> float:
++    """Calibrated hybrid-MoE achieved prefill TFLOPS across NVIDIA GPU families."""
++    if major == 10:
++        # Datacenter Blackwell (B200 / GB200)
++        return 640.0 if is_fp8 else 420.0
++    if major >= 12:
++        # Workstation / edge Blackwell (SM120 RTX PRO 6000 188-SM vs SM121 GB10 48-SM)
++        if sm_count >= 128:
++            return 280.0 if is_fp8 else 190.0
++        return 85.0 if is_fp8 else 55.0
++    if major > 10:
++        return 320.0 if is_fp8 else 220.0
++    if major == 9:
++        # Hopper (132-SM H100/H200 vs 78-SM H20)
++        if sm_count >= 114:
++            return 340.0 if is_fp8 else 240.0
++        return 130.0 if is_fp8 else 95.0
++    if major == 8 and minor >= 9:
++        # Ada Lovelace (SM89 RTX 6000 Ada / L40S with native FP8 Tensor Cores)
++        return 220.0 if is_fp8 else 150.0
++    if major == 8:
++        # Ampere (SM80 A100 108-SM / SM86 RTX A6000; FP8 runs via W8A16 Marlin)
++        if minor == 0 and sm_count >= 96:
++            return 140.0
++        return 85.0
++    return 120.0
 +
 +
 +@dataclass(frozen=True)
@@ -12049,10 +12324,10 @@ index 0000000000..89a08b37f7
 +        return sampler_output, num_sampled, num_rejected
 diff --git a/vllm/v1/worker/gpu/sample/sum_smaller_probs.py b/vllm/v1/worker/gpu/sample/sum_smaller_probs.py
 new file mode 100644
-index 0000000000..624634ae20
+index 0000000000..b1d07d4e2a
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/sample/sum_smaller_probs.py
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,232 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Deterministic cumulative smaller-probability kernel with Hopper PDL support.
@@ -12078,8 +12353,9 @@ index 0000000000..624634ae20
 +    if not current_platform.is_cuda():
 +        return False
 +    try:
-+        cap = current_platform.get_device_capability()
-+        return cap is not None and cap.major >= 9 and hasattr(tl.extra.cuda, "gdc_wait")
++        return current_platform.is_arch_support_pdl() and hasattr(
++            tl.extra.cuda, "gdc_wait"
++        )
 +    except Exception:
 +        return False
 +
@@ -13507,10 +13783,18 @@ index 006e293c7f..14d5ae901c 100644
      def resolve_draft_dtype(cls, spec: "SpeculativeConfig") -> None:
          """Keep a bfloat16 draft in bfloat16 next to a float16 target, where
 diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-index 075af34fc0..cc8af44fcd 100644
+index 075af34fc0..b65e4a061d 100644
 --- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
-@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+@@ -6,6 +6,7 @@ import torch
+ import torch.nn as nn
+ 
+ from vllm.config import VllmConfig, replace
++from vllm.platforms import current_platform
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.model_loader import get_model
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+@@ -13,6 +14,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
      _should_share,
      get_target_lm_head,
      maybe_share_target_embed,
@@ -13518,29 +13802,67 @@ index 075af34fc0..cc8af44fcd 100644
  )
  
  
-@@ -82,19 +83,16 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+@@ -82,19 +84,57 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
      maybe_share_target_embed(dflash_model, draft_inner, target_inner)
  
      target_lm_head = get_target_lm_head(target_model, target_language_model)
 -    draft_lm_head = getattr(dflash_model, "lm_head", None)
--    if (
++    draft_lm_head_quant = getattr(
++        speculative_config, "draft_lm_head_quantization", None
++    )
++    can_share_head = not getattr(dflash_model.config, "has_own_lm_head", False)
+     if (
 -        target_lm_head is not None
 -        and not getattr(dflash_model.config, "has_own_lm_head", False)
 -        and _should_share(
 -            dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
--        )
--    ):
++        draft_lm_head_quant is not None
++        and (
++            getattr(draft_lm_head_quant, "activation", None) is not None
++            or "activation" not in getattr(draft_lm_head_quant, "fields_set", ())
+         )
++        and current_platform.is_cuda()
++        and not current_platform.has_device_capability(89)
+     ):
 -        if draft_lm_head is not None:
 -            del dflash_model.lm_head
 -        dflash_model.lm_head = target_lm_head
 -        # The shared head keeps the target's head dtype when the draft runs in
 -        # its own dtype; DFlashSpeculator.to_head_dtype casts its input.
-+    installed_head = share_target_lm_head(
-+        dflash_model,
-+        target_lm_head,
-+        getattr(speculative_config, "draft_lm_head_quantization", None),
-+        can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
-+    )
++        from vllm.config.quantization import QuantSpec
++        from vllm.logger import init_logger
++
++        _logger = init_logger(__name__)
++        w8a16_spec = QuantSpec(weight=draft_lm_head_quant.weight, activation=None)
++        try:
++            installed_head = share_target_lm_head(
++                dflash_model,
++                target_lm_head,
++                w8a16_spec,
++                can_share=can_share_head,
++            )
++            _logger.info_once(
++                "Device capability < SM89 lacks native W8A8 FP8 Tensor Cores; "
++                "adapted draft_lm_head_quantization to W8A16 FP8 weight-only."
++            )
++        except (ValueError, RuntimeError):
++            _logger.info_once(
++                "Device capability < SM89 could not apply W8A16 FP8 to draft "
++                "lm_head shape; falling back to shared unquantized target lm_head."
++            )
++            installed_head = share_target_lm_head(
++                dflash_model,
++                target_lm_head,
++                None,
++                can_share=can_share_head,
++            )
++    else:
++        installed_head = share_target_lm_head(
++            dflash_model,
++            target_lm_head,
++            draft_lm_head_quant,
++            can_share=can_share_head,
++        )
 +    if installed_head is target_lm_head and target_lm_head is not None:
 +        # The unquantized shared head keeps the target's head dtype when the
 +        # draft runs in its own dtype; DFlashSpeculator.to_head_dtype casts its
