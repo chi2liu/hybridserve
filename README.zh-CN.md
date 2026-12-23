@@ -28,6 +28,8 @@ HybridServe 原生适配 40 层 `Qwen4-35B-A3B` 混合架构（交替排布 30 �
 
 ## 性能
 
+![HybridServe 单卡 H100 FP8 解码吞吐与全并发扩展曲线](docs/assets/benchmark-serving.svg)
+
 单卡 FP8 服务吞吐（`tok/s`）与延迟，测试平台为 **1× NVIDIA H100 80GB HBM3（`SM90`，CUDA 13.2）**，目标模型 `Qwen4-35B-A3B-FP8`（`TP=1`，最大投机步长 `k_max = 7`）：
 
 | 推理系统 | c=1 (tok/s) | c=1 TPOT (ms) | c=8 | c=16 | c=32 | 16K 上下文 (c=8) | 冷启动 (s) | GSM8K |
@@ -42,6 +44,8 @@ HybridServe 原生适配 40 层 `Qwen4-35B-A3B` 混合架构（交替排布 30 �
 
 在随机采样（`T = 0.6`）RL Rollout 下，无损拒绝采样在 `c=1` 仍稳定达到 **671.3 tok/s**（TPOT `1.41 ms`，`τ = 5.04`），`c=16` 达 **3,122.2 tok/s**（全程 `0` 主机同步）；双卡 H100 `DP=2 + EP` 锁步协同下，`c=64` 整机吞吐达 **7,323.8 tok/s**。
 
+![HybridServe 16K 尾延迟 SLA、RLVR 跨批确定性与混合状态环效率对比](docs/assets/benchmark-sla-rlvr.svg)
+
 H100 上 16K 预填充 + 活跃解码混跑尾延迟，以及引擎级受控批大小（`BS = 1, 8, 16`，每组 `G = 8` 条提示）RLVR 确定性审计结果：
 
 | 负载与策略 | 核心指标 | P50 / BS=1v8 | P90 / BS=1v16 | P99 ITL / 最大 \|Δlogprob\| | 结果 |
@@ -51,6 +55,8 @@ H100 上 16K 预填充 + 活跃解码混跑尾延迟，以及引擎级受控批�
 | **16K 混跑 — 14 ms 屋脊配额** | Token 间延迟 | **11.84 ms** | **13.10 ms** | **14.39 ms** | **总耗时 5.29 s（P99 -95.8%）** |
 | RLVR 推演 — 标准模式（`INV=0`） | 逐 Token 完全一致率 | 12.5% | 0.0% | 2.9367 | 第 1 步即发生分叉 |
 | **RLVR 推演 — 确定性模式（`INV=1`）** | 逐 Token 完全一致率 | **100.0%** | **100.0%** | **0.0000** | **跨批逐位一致** |
+
+![HybridServe 跨三代 NVIDIA GPU 架构（SM80 / SM90 / SM120）加速对比](docs/assets/benchmark-multiarch.svg)
 
 跨三代 NVIDIA GPU 架构实测加速对比（基于最新 `vLLM` V1 `main@a6768a2ac6` + 完整 CUDA Graph 捕获；H100 为 40 层全量生产权重，RTX PRO 6000 与 A100 为同构维度 `V=248,320, H=2048, hc=4` 标定引擎实机测试）：
 

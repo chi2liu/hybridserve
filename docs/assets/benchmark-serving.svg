@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="HybridServe single-GPU serving throughput and concurrency scaling on NVIDIA H100 FP8 with Qwen4-35B-A3B">
+<rect x="1" y="1" width="1198" height="498" rx="16" fill="#ffffff" stroke="#dbe3ee" stroke-width="1.5"/>
+<rect x="28" y="20" width="26" height="4" rx="2" fill="#06b6d4"/>
+<rect x="53" y="20" width="26" height="4" rx="0" fill="#2563eb"/>
+<rect x="78" y="20" width="26" height="4" rx="2" fill="#7c3aed"/>
+<text x="28" y="46" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#0f172a">Hybrid MoE Serving Throughput on NVIDIA H100 FP8 (Qwen4-35B-A3B, TP=1)</text>
+<text x="28" y="66" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="12.2" fill="#475569">40L Hybrid Architecture (30 GDN + 10 QSA + PLE ShortConv + 4-Stream HC + 256-Expert MoE) · Lossless greedy &amp; stochastic decoding · 0 host syncs</text>
+<rect x="28" y="78" width="1144" height="32" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<rect x="44" y="88" width="12" height="12" rx="3" fill="#cbd5e1"/>
+<text x="62" y="98.5" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#334155">SGLang / vLLM Autoregressive (AR)</text>
+<rect x="302" y="88" width="12" height="12" rx="3" fill="#f59e0b"/>
+<text x="320" y="98.5" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#334155">SGLang + DFlash2 (static k=7)</text>
+<rect x="536" y="88" width="12" height="12" rx="3" fill="#64748b"/>
+<text x="554" y="98.5" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#334155">vLLM + MTP-3 (sequential k=3)</text>
+<rect x="774" y="88" width="12" height="12" rx="3" fill="#38bdf8"/>
+<text x="792" y="98.5" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#334155">HybridServe + DFlash2</text>
+<rect x="962" y="88" width="12" height="12" rx="3" fill="#2563eb"/>
+<text x="980" y="98.5" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#1d4ed8">HybridServe + DSpark (Ours)</text>
+<rect x="28" y="122" width="558" height="340" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="46" y="149" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a">Interactive Single-Stream Decode (c = 1)</text>
+<text x="46" y="166" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#64748b">Tokens/s &amp; inter-token latency (TPOT) · Higher is faster</text>
+<rect x="404" y="135" width="164" height="24" rx="12" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
+<text x="486" y="151" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#1d4ed8">2.75× vs vLLM AR</text>
+<line x1="212.0" y1="184" x2="212.0" y2="416" stroke="#cbd5e1" stroke-width="1"/>
+<text x="212.0" y="433" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">0</text>
+<line x1="284.5" y1="184" x2="284.5" y2="416" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="284.5" y="433" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">200</text>
+<line x1="357.0" y1="184" x2="357.0" y2="416" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="357.0" y="433" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">400</text>
+<line x1="429.5" y1="184" x2="429.5" y2="416" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="429.5" y="433" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">600</text>
+<line x1="502.0" y1="184" x2="502.0" y2="416" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="502.0" y="433" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">800</text>
+<text x="357.0" y="451" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#475569">Decode Throughput (tokens/s)</text>
+<text x="202" y="201" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1e293b">SGLang v0.5.10 AR</text>
+<text x="202" y="214" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#64748b">TPOT 5.38 ms</text>
+<rect x="212.0" y="193" width="62.2" height="20" rx="4.5" fill="#cbd5e1"/>
+<text x="281.2" y="207" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#475569">171.5</text>
+<text x="202" y="238" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1e293b">vLLM AR (Baseline)</text>
+<text x="202" y="251" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#64748b">TPOT 3.80 ms · 1.00×</text>
+<rect x="212.0" y="230" width="94.0" height="20" rx="4.5" fill="#cbd5e1"/>
+<text x="313.0" y="244" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#334155">259.4</text>
+<text x="202" y="275" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1e293b">vLLM + MTP-3</text>
+<text x="202" y="288" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#64748b">TPOT 1.87 ms · 1.98×</text>
+<rect x="212.0" y="267" width="185.9" height="20" rx="4.5" fill="#64748b"/>
+<text x="404.9" y="281" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#334155">512.9</text>
+<text x="202" y="312" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1e293b">SGLang + DFlash2</text>
+<text x="202" y="325" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#64748b">TPOT 1.67 ms · 676s init</text>
+<rect x="212.0" y="304" width="199.8" height="20" rx="4.5" fill="#f59e0b"/>
+<text x="418.8" y="318" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#b45309">551.2</text>
+<text x="202" y="349" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1e293b">HybridServe + DFlash2</text>
+<text x="202" y="362" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#64748b">TPOT 1.46 ms · 2.49×</text>
+<rect x="212.0" y="341" width="234.2" height="20" rx="4.5" fill="#38bdf8"/>
+<text x="453.2" y="355" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="600" fill="#0369a1">646.2</text>
+<text x="202" y="386" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">HybridServe + DSpark</text>
+<text x="202" y="399" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" fill="#64748b">TPOT 1.32 ms · τ = 5.51</text>
+<rect x="212.0" y="378" width="258.9" height="20" rx="4.5" fill="#2563eb"/>
+<text x="477.9" y="392" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="800" fill="#1d4ed8">714.1</text>
+<rect x="514.9" y="379" width="46" height="18" rx="9" fill="#ecfeff" stroke="#67e8f9" stroke-width="1"/>
+<text x="537.9" y="391.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="700" fill="#0e7490">2.75×</text>
+<rect x="614" y="122" width="558" height="340" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="632" y="149" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a">All-Load Concurrency Scaling (c = 1 → 32)</text>
+<text x="632" y="166" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#64748b">Adaptive GPU survival cut avoids static speculation compute cliff</text>
+<rect x="984" y="135" width="170" height="24" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1"/>
+<text x="1069" y="151" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#047857">Peak 3,991 tok/s @ c=32</text>
+<line x1="674" y1="416.0" x2="1060" y2="416.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="666" y="419.5" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">0</text>
+<line x1="674" y1="366.2" x2="1060" y2="366.2" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="666" y="369.7" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">1,000</text>
+<line x1="674" y1="316.4" x2="1060" y2="316.4" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="666" y="319.9" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">2,000</text>
+<line x1="674" y1="266.7" x2="1060" y2="266.7" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="666" y="270.2" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">3,000</text>
+<line x1="674" y1="216.9" x2="1060" y2="216.9" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="666" y="220.4" text-anchor="end" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#64748b">4,000</text>
+<line x1="696.0" y1="416" x2="696.0" y2="421" stroke="#94a3b8" stroke-width="1"/>
+<text x="696.0" y="435" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">c = 1</text>
+<line x1="810.0" y1="416" x2="810.0" y2="421" stroke="#94a3b8" stroke-width="1"/>
+<text x="810.0" y="435" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">c = 8</text>
+<line x1="924.0" y1="416" x2="924.0" y2="421" stroke="#94a3b8" stroke-width="1"/>
+<text x="924.0" y="435" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">c = 16</text>
+<line x1="1038.0" y1="416" x2="1038.0" y2="421" stroke="#94a3b8" stroke-width="1"/>
+<text x="1038.0" y="435" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">c = 32</text>
+<text x="867" y="451" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#475569">Concurrent Client Load (Total Output tokens/s)</text>
+<polyline fill="none" stroke="#cbd5e1" stroke-width="2.0" stroke-dasharray="4,3" points="696.0,407.5 810.0,365.1 924.0,335.6 1038.0,293.7"/>
+<circle cx="696.0" cy="407.5" r="3.2" fill="#cbd5e1" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="810.0" cy="365.1" r="3.2" fill="#cbd5e1" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="924.0" cy="335.6" r="3.2" fill="#cbd5e1" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="1038.0" cy="293.7" r="3.2" fill="#cbd5e1" stroke="#ffffff" stroke-width="1.2"/>
+<polyline fill="none" stroke="#94a3b8" stroke-width="2.2" points="696.0,403.1 810.0,357.9 924.0,327.6 1038.0,281.8"/>
+<circle cx="696.0" cy="403.1" r="3.4" fill="#94a3b8" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="810.0" cy="357.9" r="3.4" fill="#94a3b8" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="924.0" cy="327.6" r="3.4" fill="#94a3b8" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="1038.0" cy="281.8" r="3.4" fill="#94a3b8" stroke="#ffffff" stroke-width="1.2"/>
+<polyline fill="none" stroke="#f59e0b" stroke-width="2.3" stroke-dasharray="5,3" points="696.0,388.6 810.0,282.3 924.0,277.0 1038.0,246.6"/>
+<circle cx="696.0" cy="388.6" r="3.8" fill="#f59e0b" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="810.0" cy="282.3" r="3.8" fill="#f59e0b" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="924.0" cy="277.0" r="3.8" fill="#f59e0b" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="1038.0" cy="246.6" r="3.8" fill="#f59e0b" stroke="#ffffff" stroke-width="1.2"/>
+<polyline fill="none" stroke="#64748b" stroke-width="2.3" points="696.0,390.5 810.0,310.6 924.0,272.2 1038.0,220.0"/>
+<circle cx="696.0" cy="390.5" r="3.8" fill="#64748b" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="810.0" cy="310.6" r="3.8" fill="#64748b" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="924.0" cy="272.2" r="3.8" fill="#64748b" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="1038.0" cy="220.0" r="3.8" fill="#64748b" stroke="#ffffff" stroke-width="1.2"/>
+<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="696.0,383.8 810.0,282.6 924.0,263.0 1038.0,217.4"/>
+<circle cx="696.0" cy="383.8" r="4.0" fill="#38bdf8" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="810.0" cy="282.6" r="4.0" fill="#38bdf8" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="924.0" cy="263.0" r="4.0" fill="#38bdf8" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="1038.0" cy="217.4" r="4.0" fill="#38bdf8" stroke="#ffffff" stroke-width="1.2"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="3.2" points="696.0,380.5 810.0,278.2 924.0,260.9 1038.0,218.5"/>
+<circle cx="696.0" cy="380.5" r="4.8" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="810.0" cy="278.2" r="4.8" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="924.0" cy="260.9" r="4.8" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="1038.0" cy="218.5" r="4.8" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<text x="696.0" y="368.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="800" fill="#1d4ed8">714</text>
+<text x="810.0" y="265.2" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="800" fill="#1d4ed8">2,768</text>
+<text x="924.0" y="247.9" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="800" fill="#1d4ed8">3,116</text>
+<text x="1048" y="212.4" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="800" fill="#1d4ed8">HybridServe: 3,991</text>
+<text x="1048" y="231.0" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#475569">vLLM MTP-3: 3,937</text>
+<text x="1048" y="250.6" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#b45309">SGL+DF2: 3,402</text>
+<text x="1048" y="282.8" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700" fill="#475569">vLLM AR: 2,697</text>
+<text x="1048" y="300.7" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.8" font-weight="600" fill="#64748b">SGL AR: 2,456</text>
+<text x="816" y="328.6" text-anchor="start" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="9.6" font-weight="600" fill="#475569">MTP-3: 2,118</text>
+<text x="28" y="483" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Cold-start initialization on H100: HybridServe 71.5 s vs vLLM + MTP-3 234.6 s (3.3× faster) and SGLang + DFlash2 675.5 s (9.4× faster) · 2× H100 DP+EP reaches 7,324 tok/s @ c=64</text>
+</svg>

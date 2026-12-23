@@ -28,6 +28,8 @@ HybridServe runs 40-layer `Qwen4-35B-A3B` models—interleaving 30 Gated-DeltaNe
 
 ## Performance
 
+![HybridServe serving throughput and concurrency scaling on NVIDIA H100 FP8](docs/assets/benchmark-serving.svg)
+
 Single-GPU serving throughput (`tok/s`) and latency on **1× NVIDIA H100 80GB HBM3 (`SM90`, CUDA 13.2)** with `Qwen4-35B-A3B-FP8` (`TP=1`) and `k_max = 7` speculative blocks:
 
 | System | c=1 (tok/s) | c=1 TPOT (ms) | c=8 | c=16 | c=32 | 16K ctx (c=8) | Cold Start (s) | GSM8K |
@@ -42,6 +44,8 @@ Single-GPU serving throughput (`tok/s`) and latency on **1× NVIDIA H100 80GB HB
 
 Under stochastic RL sampling (`T = 0.6`), lossless rejection sampling sustains **671.3 tok/s** at `c=1` (`1.41 ms` TPOT, `τ = 5.04`) and **3,122.2 tok/s** at `c=16` (`0` host syncs). With 2× H100 lockstep `DP=2 + EP` speculative budget sync, cluster throughput reaches **7,323.8 tok/s** at `c=64`.
 
+![HybridServe 16K tail SLA, RLVR batch-invariance, and hybrid state efficiency](docs/assets/benchmark-sla-rlvr.svg)
+
 Mixed 16K prefill + active decode tail latency and engine-controlled RLVR rollout invariance (`BS = 1, 8, 16`, `G = 8` prompts) on H100:
 
 | Workload & Policy | Key Metric | P50 / BS=1v8 | P90 / BS=1v16 | P99 ITL / Max \|Δlogprob\| | Outcome |
@@ -51,6 +55,8 @@ Mixed 16K prefill + active decode tail latency and engine-controlled RLVR rollou
 | **16K Mixed — 14 ms Roofline Quota** | Inter-token latency | **11.84 ms** | **13.10 ms** | **14.39 ms** | **5.29 s (-95.8% P99)** |
 | RLVR Rollout — Standard (`INV=0`) | Exact token match | 12.5% | 0.0% | 2.9367 | Diverges at step 1 |
 | **RLVR Rollout — Deterministic (`INV=1`)** | Exact token match | **100.0%** | **100.0%** | **0.0000** | **Bitwise identical** |
+
+![HybridServe cross-architecture GPU acceleration across SM80, SM90, and SM120](docs/assets/benchmark-multiarch.svg)
 
 Measured across three NVIDIA GPU generations (`vLLM` V1 `main@a6768a2ac6` + full CUDA Graph capture; full-depth 40L FP8/BF16 on H100 and production-isomorphic `V=248,320, H=2048, hc=4` calibrated engines on RTX PRO 6000 and A100):
 
